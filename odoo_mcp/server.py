@@ -242,6 +242,129 @@ def _translation_terms_by_source(result: Any, source_lang: str, lang: str) -> di
     }
 
 
+# website.page content lives in the view arch_db, where every translatable term is
+# stored term-by-term (xml_translate). The term 'source' is always the en_US value
+# (Odoo's base language), and a term is the serialized content of one translated
+# element, so its first tag is the element tag. Headings come from the nearest
+# preceding h1-h6 in the arch, which lets an operator identify a repeated term.
+_PAGE_HEADING_TAG = re.compile(r'<(h[1-6])(?:\s[^>]*)?>', re.I)
+_PAGE_TERM_ROOT_TAG = re.compile(r'^\s*<(\w+)')
+_PAGE_CLOSING_HEADING = re.compile(r'</(h[1-6])>', re.I)
+_PAGE_INLINE_TEXT = re.compile(r'<[^>]+>')
+_PAGE_WHITESPACE = re.compile(r'\s+')
+
+
+async def _website_active_languages(api: OdooJson2, website_id: int) -> set[str]:
+    """Return the res.lang codes active on the website."""
+    website = await api.read("website", website_id, ["language_ids", "default_lang_id"])
+    language_ids = {_relation_id(item) for item in website.get("language_ids", [])}
+    language_ids.discard(None)
+    languages = await api.search_read(
+        "res.lang", [["active", "=", True]], ["id", "code"], 1000,
+    )
+    return {
+        item.get("code") for item in languages
+        if item.get("id") in language_ids and isinstance(item.get("code"), str)
+    }
+
+
+def _page_nearest_heading(arch_db: str, pos: int) -> str | None:
+    """Return the text of the nearest h1-h6 at or before pos, or None."""
+    if pos < 0:
+        return None
+    last = None
+    for match in _PAGE_HEADING_TAG.finditer(arch_db[:pos]):
+        last = match
+    if last is None:
+        return None
+    end_match = _PAGE_CLOSING_HEADING.search(arch_db[last.end():])
+    if end_match is None:
+        return None
+    raw = arch_db[last.end():last.end() + end_match.start()]
+    text = _PAGE_INLINE_TEXT.sub("", raw)
+    return _PAGE_WHITESPACE.sub(" ", text).strip() or None
+
+
+def _page_term_context(arch_db: str, terms: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Attach best-effort context (element tag + nearest heading) to each term."""
+    context: list[dict[str, Any]] = []
+    for row in terms:
+        source = row.get("source")
+        if not isinstance(source, str):
+            context.append({"tag": None, "heading": None})
+            continue
+        pos = arch_db.find(source.strip())
+        root_match = _PAGE_TERM_ROOT_TAG.match(source)
+        context.append({
+            "tag": root_match.group(1) if root_match else None,
+            "heading": _page_nearest_heading(arch_db, pos),
+        })
+    return context
+
+
+def _page_terms_summary(arch_db: str, rows: list, source_lang: str) -> list[dict[str, Any]]:
+    """Group raw get_field_translations rows into ordered terms with context + values.
+
+    Each term's ``source`` is the base-language (arch) term, which is the escaped text
+    as stored in the arch. The base language's own value in the raw rows is empty, so it
+    is filled from ``source``; every other language keeps its stored (escaped) value, so
+    an ``old_text`` copied from here matches what is written back.
+    """
+    sources_ordered: list[str] = []
+    grouped: dict[str, list] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("source"), str):
+            continue
+        src = row["source"]
+        if src not in grouped:
+            sources_ordered.append(src)
+            grouped[src] = []
+        grouped[src].append(row)
+    context = _page_term_context(arch_db, [{"source": src} for src in sources_ordered])
+    terms: list[dict[str, Any]] = []
+    for idx, src in enumerate(sources_ordered):
+        rows_for_src = [r for r in grouped[src] if isinstance(r, dict)]
+        values: dict[str, Any] = {}
+        for r in rows_for_src:
+            lang = r.get("lang")
+            values[lang] = src if lang == source_lang else r.get("value")
+        terms.append({
+            "term_id": idx + 1,
+            "source": src,
+            "context": context[idx],
+            "values": values,
+            "translations": [{"lang": r.get("lang"), "value": values.get(r.get("lang"), "")}
+                             for r in rows_for_src],
+        })
+    return terms
+
+
+async def _page_languages(
+    api: OdooJson2, website_id: int, requested: list[str] | None,
+) -> tuple[str, list[str]]:
+    """Resolve (source_language, languages) for a page's text fields.
+
+    The arch_db source term is always en_US. ``requested`` (if given) is validated
+    against the website's active languages; otherwise the active languages are used.
+    """
+    active = await _website_active_languages(api, website_id)
+    if not active:
+        raise ValueError(f"Website {website_id} has no active language")
+    if requested:
+        unknown = [lang for lang in requested if lang not in active]
+        if unknown:
+            raise ValueError(
+                f"Language(s) {', '.join(sorted(unknown))} are not active on website {website_id}"
+            )
+        languages = list(requested)
+    else:
+        languages = sorted(active)
+    # en_US is the arch_db source language and must be available for term mapping.
+    if "en_US" not in languages:
+        languages = ["en_US", *languages]
+    return "en_US", languages
+
+
 def _blog_content(content: str | None, content_format: str,
                   name: str | None) -> tuple[str | None, str | None]:
     """Return (content HTML, name) after applying the requested content format."""
@@ -2349,6 +2472,148 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         try:
             return {"unpublished": await api.write("website.page", _positive_id(page_id, "page_id"),
                                                     {"is_published": False})}
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def get_page_texts(
+        instance: str, page_id: int, ctx: Context,
+        langs: Annotated[str | None, Field(description="Comma-separated Odoo lang codes to include, e.g. 'es_419,en_US'. Omit to use the website's active languages.")] = None,
+        company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+    ) -> dict[str, Any]:
+        """Read the translatable text terms of a website page, without changing anything.
+
+        Each term is reported with its source text (en_US, the page base language), its
+        value per language, and best-effort context (the element tag and nearest heading)
+        so the exact text can be identified. Uses the page's own view and reads only.
+        """
+        require_tool_access("get_page_texts", instance)
+        page_id = _positive_id(page_id, "page_id")
+        requested = [lang.strip() for lang in langs.split(",") if lang.strip()] if langs else None
+        if requested:
+            for lang in requested:
+                _validate_lang_code(lang)
+        api = target(instance, company)
+        try:
+            page = await api.read("website.page", page_id, PAGE_FIELDS)
+            website_id = _relation_id(page.get("website_id"))
+            if not website_id:
+                raise ValueError("Page has no website; there is nothing to translate against")
+            view_id = _relation_id(page.get("view_id"))
+            if not view_id:
+                raise OdooApiError("Page has no readable website view")
+            source_lang, languages = await _page_languages(api, website_id, requested)
+            arch_db = await api.read("ir.ui.view", view_id, ["arch_db"], context={"lang": source_lang})
+            arch_db = arch_db.get("arch_db") or ""
+            result = await api.get_field_translations("ir.ui.view", view_id, "arch_db", languages)
+            if not isinstance(result, (list, tuple)) or not result or not isinstance(result[0], list):
+                raise OdooApiError("Odoo returned an unexpected get_field_translations response")
+            terms = _page_terms_summary(arch_db, result[0], source_lang)
+            return {
+                "page": {k: page.get(k) for k in ("id", "name", "url", "is_published", "website_id")},
+                "source_language": source_lang,
+                "languages": languages,
+                "terms": terms,
+            }
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def update_page_texts(
+        instance: str, page_id: int, changes: list[dict[str, Any]], ctx: Context,
+        dry_run: bool = True,
+        company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+    ) -> dict[str, Any]:
+        """Change translatable text on a website page, term by term.
+
+        Each change is {"term_id": <id from get_page_texts>, "lang": <code>,
+        "old_text": <current text>, "new_text": <replacement>}. old_text must match the
+        term exactly (in `lang`, or the en_US source); a mismatch is rejected instead of
+        silently ignored. Inline tags, attributes and order are preserved and the whole
+        edit is a single write. dry_run returns the proposed diff without writing. Never
+        edits a published page.
+        """
+        require_tool_access("update_page_texts", instance)
+        page_id = _positive_id(page_id, "page_id")
+        if not isinstance(changes, list) or not changes:
+            raise ValueError("changes must be a non-empty list")
+        for i, change in enumerate(changes):
+            if not isinstance(change, dict):
+                raise ValueError(f"changes[{i}] must be an object")
+            lang = change.get("lang")
+            if not isinstance(lang, str):
+                raise ValueError(f"changes[{i}].lang must be a language code")
+            _validate_lang_code(lang)
+            old = change.get("old_text")
+            new = change.get("new_text")
+            if not isinstance(old, str) or not old.strip():
+                raise ValueError(f"changes[{i}].old_text must be a non-empty string")
+            if not isinstance(new, str) or not new.strip():
+                raise ValueError(f"changes[{i}].new_text must be a non-empty string")
+            if change.get("term_id") is not None:
+                _positive_id(change["term_id"], f"changes[{i}].term_id")
+        api = target(instance, company)
+        try:
+            page = await api.read("website.page", page_id, PAGE_FIELDS)
+            if page.get("is_published"):
+                raise ValueError(
+                    "page is published; unpublish it or apply on a copy first "
+                    "(never edit published pages)"
+                )
+            website_id = _relation_id(page.get("website_id"))
+            view_id = _relation_id(page.get("view_id"))
+            if not view_id:
+                raise OdooApiError("Page has no readable website view")
+            langs_in_changes = {change.get("lang") for change in changes}
+            source_lang, languages = await _page_languages(api, website_id, sorted(langs_in_changes))
+            result = await api.get_field_translations("ir.ui.view", view_id, "arch_db", languages)
+            if not isinstance(result, (list, tuple)) or not result or not isinstance(result[0], list):
+                raise OdooApiError("Odoo returned an unexpected get_field_translations response")
+            terms = _page_terms_summary("", result[0], source_lang)
+            by_id = {term["term_id"]: term for term in terms}
+            proposed: list[dict[str, Any]] = []
+            translations: dict[str, dict[str, str]] = {}
+            for i, change in enumerate(changes):
+                lang = change["lang"]
+                old = change["old_text"]
+                new = change["new_text"]
+                term_id = change.get("term_id")
+                if term_id is not None:
+                    candidates = [by_id[term_id]] if term_id in by_id else []
+                    if candidates and not (candidates[0]["source"] == old or candidates[0]["values"].get(lang) == old):
+                        raise ValueError(
+                            f"changes[{i}]: old_text {old!r} does not match term {term_id} "
+                            f"in language {lang}"
+                        )
+                else:
+                    candidates = [
+                        term for term in terms
+                        if term["source"] == old or term["values"].get(lang) == old
+                    ]
+                if not candidates:
+                    label = f"term {term_id}" if term_id is not None else f"{lang} text {old!r}"
+                    raise ValueError(
+                        f"changes[{i}]: no translatable term found for {label}"
+                    )
+                for term in candidates:
+                    keys = {term["source"], term["values"].get(lang), old}
+                    keys.discard(None)
+                    entry = translations.setdefault(lang, {})
+                    for key in keys:
+                        entry[key] = new
+                proposed.append({
+                    "term_id": candidates[0]["term_id"],
+                    "lang": lang,
+                    "old_text": old,
+                    "new_text": new,
+                })
+            if dry_run:
+                return {"dry_run": True, "page": {
+                    "id": page.get("id"), "name": page.get("name"),
+                    "url": page.get("url"), "is_published": page.get("is_published"),
+                }, "proposed": proposed, "count": len(proposed)}
+            await api.update_field_translations("ir.ui.view", view_id, "arch_db", translations)
+            return {"dry_run": False, "updated": True, "applied": proposed}
         finally:
             await api.close()
 

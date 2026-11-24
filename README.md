@@ -35,6 +35,7 @@ Business tools accept an optional exact `company` name. The server lists compani
 - Search and read RFQs and purchase orders; create draft RFQs, edit their header and lines, and confirm them with separate roles. Create draft vendor bills from confirmed orders when Odoo reports invoiceable quantities; posting bills remains an Odoo-side action.
 - Create and update projects and tasks with validated fields, including task assignees; move tasks between project stages and allowed states; archive and restore tasks and projects.
 - Search and read website pages, update page content, and publish or unpublish with separate tools.
+- Read and change the translatable text of a website page with `get_page_texts` and `update_page_texts`, without touching the page's design or structure. `get_page_texts` lists each translatable term with its source text and its value in each active language, plus best-effort context (the element tag and nearest heading) so the exact term can be identified. `update_page_texts` changes one or more terms by matching the current text exactly; inline tags, attributes and order are preserved and the whole edit is a single write. It never edits a published page. See [Website page text](#website-page-text).
 - List websites and blogs; search, read, create, and edit blog posts with explicit website targeting. `create_blog_post` and `update_blog_post` write in the Odoo connection user's language, which must be the website's primary language. To translate a post, create it in the primary language, call `get_blog_post_translation_terms`, then send the returned term map as `content_terms` to `set_blog_post_translation`; this updates HTML terms without replacing the primary content. Editors can attach public cover images; schedulers can set a future publication time. Blog creation always starts unpublished, and publish/unpublish use separate tools and roles.
 - `create_blog_post` and `update_blog_post` accept `content_format`: `html` (default, content stored as given) or `marked_text`. `set_blog_post_translation` accepts `content_marked_text` as an alternative to `content_terms`. See [Marked text format](#marked-text-format).
 - `update_blog` renames a blog or changes its subtitle in one active website language (`lang` is required). Renaming changes the blog's URL slug.
@@ -42,6 +43,17 @@ Business tools accept an optional exact `company` name. The server lists compani
 - `create_blog_post` and `update_blog_post` accept an optional `lang` (Odoo code such as `en_US`). It must be the website's primary language, otherwise the call fails without writing; the post is then written in that language whatever the Odoo user's language is. Clients use it to check that their original text is in the language Odoo expects before adding translations.
 - Until its scheduled date, Odoo hides a post only from the blog list; its URL, `/feed`, and `/sitemap.xml` already show it.
 - Scheduling also sends Odoo's new-post notification to blog followers immediately.
+
+## Website page text
+
+Website pages store their text in the page's own `ir.ui.view` arch (`view_id`), where every translatable term is stored term-by-term (`xml_translate`). `get_page_texts` and `update_page_texts` read and edit those terms through that arch, so inline tags, attributes and order are preserved and nothing else on the page changes.
+
+**How the original text is identified when the primary language is not English.** The arch's source term is always the page's base (primary) language, which is `en_US` on most sites regardless of the site's display language. `get_field_translations` therefore returns each term with its `source` in `en_US` and the translated value under each requested `lang`. Because of this, `get_page_texts` reports the `source_language` (e.g. `en_US`) and lists each term's source text plus its value per language; an operator identifies the term to change by that source text (and the nearest heading when terms repeat). `update_page_texts` matches `old_text` against that source, or against the term's stored value in the requested `lang`.
+
+**Use these tools, not `update_page_content`, for text changes.** `update_page_content` replaces whole fields (such as the page `content`) and is meant for replacing an entire field's value, not for editing a single string inside a page. To change one text while leaving the rest of the page untouched, use `get_page_texts` to find the term, then `update_page_texts` with `{term_id, lang, old_text, new_text}`. The change is validated (an `old_text` that does not match the term is rejected, never silently ignored), and the whole edit is a single atomic write.
+
+**Safety.** `update_page_texts` refuses to edit a published page; unpublish it or apply the change on a disposable copy first. It validates the requested `lang` against the website's active languages and rejects unknown ones.
+
 - Authenticate MCP users with bearer tokens and grant permissions through named roles.
 - Manage Odoo connections, users, roles, token rotation, and revocation in a local admin page.
 - List Odoo companies available to the technical user and apply an explicit company context to business tools.
@@ -118,7 +130,7 @@ To keep configuration outside the repository, set `MCP_CONNECTIONS_DIR` in the i
 
 | Role | Tools |
 | --- | --- |
-| `viewer` | Connection check and project, task, support ticket, and page search/read; archived records can be included in searches |
+| `viewer` | Connection check and project, task, support ticket, and page search/read; read page text; archived records can be included in searches |
 | `task_editor` | Create and update tasks; list project stages and change task stage/state |
 | `task_archiver` | Archive and restore tasks |
 | `support_ticket_editor` | Update ticket subject, description, priority, team, stage, and assignee; `clear_assignee` removes the assignee |
@@ -130,7 +142,7 @@ To keep configuration outside the repository, set `MCP_CONNECTIONS_DIR` in the i
 | `mail_template_editor` | Search, read, create, edit, archive, and reactivate mail templates |
 | `mail_template_translator` | Read and update translated template name, subject, and HTML body for an active language |
 | `project_manager` | Search, read, create, update, archive, and restore projects; list task stages |
-| `website_editor` | Edit page content |
+| `website_editor` | Edit page content and page text |
 | `publisher` | Publish and unpublish pages |
 | `blog_editor` | List websites and blogs; rename blogs per language; search, read, create, edit, and translate blog posts |
 | `blog_publisher` | List websites and blogs; search, read, publish, and unpublish blog posts |

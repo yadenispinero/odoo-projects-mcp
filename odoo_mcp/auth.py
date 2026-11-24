@@ -32,6 +32,7 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
             "list_crm_stages",
             "search_pages",
             "get_page",
+            "get_page_texts",
         }
     ),
     "task_editor": frozenset({
@@ -56,7 +57,11 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
     "mail_template_translator": frozenset({"get_mail_template_translation", "update_mail_template_translation"}),
     "crm_editor": frozenset({"create_crm_opportunity", "update_crm_opportunity", "set_crm_opportunity_stage",
                              "archive_crm_opportunity", "unarchive_crm_opportunity"}),
-    "website_editor": frozenset({"update_page_content"}),
+    "website_editor": frozenset({
+        "update_page_content",
+        "get_page_texts",
+        "update_page_texts",
+    }),
     "publisher": frozenset({"publish_page", "unpublish_page"}),
     "blog_editor": frozenset({
         "list_websites", "search_blogs", "update_blog", "search_blog_posts", "get_blog_post",

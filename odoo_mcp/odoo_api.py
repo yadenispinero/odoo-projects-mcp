@@ -204,6 +204,9 @@ class OdooJson2:
         if method == "update_field_translations":
             kwargs = {key: payload[key] for key in ("source_lang", "context") if key in payload}
             return [payload["ids"], payload["field_name"], payload["translations"]], kwargs
+        if method == "copy":
+            kwargs = {"context": payload["context"]} if "context" in payload else {}
+            return [payload["ids"], payload.get("default")], kwargs
         if method == "unlink":
             kwargs = {"context": payload["context"]} if "context" in payload else {}
             return [payload["ids"]], kwargs
@@ -282,12 +285,17 @@ class OdooJson2:
 
     async def update_field_translations(
         self, model: str, record_id: int, field_name: str, translations: dict[str, Any],
-        source_lang: str,
+        source_lang: str | None = None,
     ) -> bool:
-        result = await self.call(model, "update_field_translations", {
+        payload: dict[str, Any] = {
             "ids": [record_id], "field_name": field_name,
-            "translations": translations, "source_lang": source_lang,
-        })
+            "translations": translations,
+        }
+        # source_lang is only meaningful for the JSON-2 transport (Odoo 19), where
+        # update_field_translations accepts it; XML-RPC rejects it, so omit it.
+        if source_lang is not None:
+            payload["source_lang"] = source_lang
+        result = await self.call(model, "update_field_translations", payload)
         if result is not True:
             raise OdooApiError(f"Unexpected response from {model}.update_field_translations")
         return result

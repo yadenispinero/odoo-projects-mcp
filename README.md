@@ -168,6 +168,18 @@ docker run --rm odoo-projects-mcp-test
 
 An opt-in, read-only version probe is available by setting `ODOO_TEST_BASE_URL` for the test container. It checks `/web/version`; it does not validate authenticated reads, writes, or tenant isolation. These are documented validation gaps.
 
+## Deployment (important)
+
+The MCP runs in Docker and `compose.yaml` builds the image with `build: .`, which **copies the code into the image at build time** — it does not mount the project folder. Tenant data lives in a mounted volume at `/home/yade/Claude/Conexions/mcp-state`, so it is never part of the image.
+
+Because of this, a plain `docker restart odoo-mcp` only starts the existing image and will run **stale code** if the image was not rebuilt. After any change to the MCP code, rebuild and recreate instead of restarting:
+
+```sh
+cd "/home/yade/Claude/MCP Odoo" && docker compose up -d --build
+```
+
+`--build` rebuilds the image with the current code; `up -d` recreates the container. The `mcp-state` volume is untouched, so tenant data is preserved.
+
 ## Project status
 
 The prototype has been exercised against an Odoo 19 Community test instance. The authenticated Odoo operations, multi-instance isolation, remote identity, audit retention, and production deployment controls still need a repeatable verification plan before production use.

@@ -117,6 +117,21 @@ def _purchase_datetime(value: str, label: str) -> str:
     return _validate_date(value, label) + " 00:00:00"
 
 
+PARTNER_FIELDS = ["id", "name", "is_company", "parent_id", "email", "phone", "mobile", "website",
+                  "street", "street2", "city", "zip", "country_id", "category_id", "active"]
+
+
+async def _partner_read_fields(api) -> list[str]:
+    """Partner fields that exist in this Odoo: `mobile` was removed from res.partner in Odoo 19."""
+    metadata = await api.fields_get("res.partner", ["type"])
+    return [name for name in PARTNER_FIELDS if name in metadata]
+
+
+async def _check_partner_values(api, values: dict[str, Any]) -> None:
+    if "mobile" in values and "mobile" not in await api.fields_get("res.partner", ["type"]):
+        raise ValueError("This Odoo has no mobile field on contacts (Odoo 19+): use phone")
+
+
 async def _purchase_order(api: OdooJson2, order_id: int, fields: list[str] | None = None) -> dict[str, Any]:
     return await api.read("purchase.order", _positive_id(order_id, "purchase_order_id"),
                           fields or PURCHASE_ORDER_FIELDS)
@@ -1038,8 +1053,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         api = target(instance, company)
         try:
             return await api.search_read("res.partner", domain,
-                ["id", "name", "is_company", "parent_id", "email", "phone", "mobile", "website",
-                 "street", "street2", "city", "zip", "country_id", "category_id", "active"],
+                await _partner_read_fields(api),
                 _limit(limit), offset=_offset(offset), context={"active_test": not include_archived})
         finally:
             await api.close()
@@ -1052,8 +1066,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         api = target(instance, company)
         try:
             return await api.read("res.partner", _positive_id(partner_id, "partner_id"),
-                ["id", "name", "is_company", "parent_id", "email", "phone", "mobile", "website",
-                 "street", "street2", "city", "zip", "country_id", "category_id", "active"])
+                await _partner_read_fields(api))
         finally:
             await api.close()
 
@@ -1083,6 +1096,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["category_id"] = [[6, 0, [_positive_id(item, "category_id") for item in category_ids]]]
         api = target(instance, company)
         try:
+            await _check_partner_values(api, values)
             return {"partner_id": await api.create("res.partner", values)}
         finally:
             await api.close()
@@ -1124,6 +1138,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         api = target(instance, company)
         try:
             await api.read("res.partner", _positive_id(partner_id, "partner_id"), ["id"])
+            await _check_partner_values(api, values)
             return {"updated": await api.write("res.partner", partner_id, values)}
         finally:
             await api.close()

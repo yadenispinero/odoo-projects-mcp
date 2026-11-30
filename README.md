@@ -34,6 +34,7 @@ Business tools accept an optional exact `company` name. The server lists compani
 - Search, create, edit, archive, and reactivate Odoo mail templates; read and update template name, subject, and HTML body translations with a dedicated translation role. Base template edits use the Odoo connection user's default language; translation operations require an active Odoo language code.
 - Search and read RFQs and purchase orders; create draft RFQs, edit their header and lines, and confirm them with separate roles. Create draft vendor bills from confirmed orders when Odoo reports invoiceable quantities; posting bills remains an Odoo-side action.
 - Create and update projects and tasks with validated fields, including task assignees; move tasks between project stages and allowed states; archive and restore tasks and projects.
+- Read, create, update, and archive entries of the `xopgi_sam` information asset register and its categories (see below).
 - Search and read website pages, update page content, and publish or unpublish with separate tools.
 - Read and change the translatable text of a website page with `get_page_texts` and `update_page_texts`, without touching the page's design or structure. `get_page_texts` lists each translatable term with its source text and its value in each active language, plus best-effort context (the element tag and nearest heading) so the exact term can be identified. `update_page_texts` changes one or more terms by matching the current text exactly; inline tags, attributes and order are preserved and the whole edit is a single write. It never edits a published page. See [Website page text](#website-page-text).
 - List websites and blogs; search, read, create, and edit blog posts with explicit website targeting. `create_blog_post` and `update_blog_post` write in the Odoo connection user's language, which must be the website's primary language. To translate a post, create it in the primary language, call `get_blog_post_translation_terms`, then send the returned term map as `content_terms` to `set_blog_post_translation`; this updates HTML terms without replacing the primary content. Editors can attach public cover images; schedulers can set a future publication time. Blog creation always starts unpublished, and publish/unpublish use separate tools and roles.
@@ -43,6 +44,20 @@ Business tools accept an optional exact `company` name. The server lists compani
 - `create_blog_post` and `update_blog_post` accept an optional `lang` (Odoo code such as `en_US`). It must be the website's primary language, otherwise the call fails without writing; the post is then written in that language whatever the Odoo user's language is. Clients use it to check that their original text is in the language Odoo expects before adding translations.
 - Until its scheduled date, Odoo hides a post only from the blog list; its URL, `/feed`, and `/sitemap.xml` already show it.
 - Scheduling also sends Odoo's new-post notification to blog followers immediately.
+
+## Information asset register
+
+For Odoo 19 databases with the **Information Assets** module (`xopgi_sam`), the asset tools read and write the register so a caller can load it, for example from a spreadsheet. The caller reads the sheet, translates labels into technical values, and decides whether each row is created or updated; there is no "import sheet" tool and nothing is deleted.
+
+- `search_information_assets` (exact `asset_code` is the key to know whether an asset exists; `query` matches name or code), `get_information_asset`.
+- `search_information_asset_categories`: category names are translatable. With `name` it matches exactly (case-insensitive) in `en_US` and in `lang`, and returns `names` per language and `matched_langs`.
+- `list_information_asset_options`: technical values and labels of every accepted selection field, plus personal-data categories, technology types, and client platforms.
+- `search_information_asset_users`: internal users (`id`, `name`) for owner and technician fields.
+- `create_information_asset` / `update_information_asset` take a `values` object restricted to an allowlist of 25 fields; unknown fields are an error. Selections take the technical value, relations take IDs that must exist inside their scope (software categories only, internal users only), many2many fields take a full list of IDs, and dates use `YYYY-MM-DD`.
+- `create_information_asset_category` / `update_information_asset_category` write translatable texts in an explicit `lang`. Writing a Spanish name as `en_US` would rename the category for every language without its own translation.
+- `archive_information_asset` / `unarchive_information_asset`.
+
+Tools only see `maintenance.equipment` records with `is_software_asset = True` and categories with `sam_is_software_category = True`, and set those flags on create. A sent `sam_next_review_date` is kept; when omitted, Odoo computes it from `sam_last_review_date` and the category interval. Without `sam_asset_code`, Odoo assigns one from the category sequence. Creating or updating one asset takes two calls: `search_information_assets(asset_code=...)`, then `create_information_asset` or `update_information_asset`. Errors start with a stable code (`unknown_field`, `field_unavailable`, `invalid_value`, `invalid_selection`, `invalid_date`, `invalid_relation`, `out_of_scope`, `empty_values`).
 
 ## Website page text
 
@@ -147,6 +162,9 @@ To keep configuration outside the repository, set `MCP_CONNECTIONS_DIR` in the i
 | `blog_editor` | List websites and blogs; rename blogs per language; search, read, create, edit, and translate blog posts |
 | `blog_publisher` | List websites and blogs; search, read, publish, and unpublish blog posts |
 | `blog_scheduler` | Schedule blog posts for a future date |
+| `asset_viewer` | Search and read information assets and their categories, options, and internal users |
+| `asset_editor` | `asset_viewer` tools plus create and update information assets and asset categories |
+| `asset_archiver` | Archive and reactivate information assets |
 | `purchase_viewer` | Search and read RFQs, purchase orders, and their lines |
 | `purchase_manager` | Create draft RFQs and edit draft/sent RFQ headers and lines |
 | `purchase_approver` | Confirm draft/sent RFQs into purchase orders |

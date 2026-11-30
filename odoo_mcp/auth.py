@@ -73,6 +73,17 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
         "publish_blog_post", "unpublish_blog_post",
     }),
     "blog_scheduler": frozenset({"schedule_blog_post"}),
+    "asset_viewer": frozenset({
+        "search_information_assets", "get_information_asset", "search_information_asset_categories",
+        "list_information_asset_options", "search_information_asset_users",
+    }),
+    "asset_editor": frozenset({
+        "search_information_assets", "get_information_asset", "search_information_asset_categories",
+        "list_information_asset_options", "search_information_asset_users",
+        "create_information_asset", "update_information_asset",
+        "create_information_asset_category", "update_information_asset_category",
+    }),
+    "asset_archiver": frozenset({"archive_information_asset", "unarchive_information_asset"}),
     "purchase_viewer": frozenset({"search_purchase_orders", "get_purchase_order", "search_purchase_representatives"}),
     "purchase_manager": frozenset({
         "search_purchase_orders", "get_purchase_order", "search_purchase_representatives", "create_purchase_order",

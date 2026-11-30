@@ -19,6 +19,7 @@ ROLE_GROUPS = [
     {"module": "Compras y facturación", "roles": ["purchase_viewer", "purchase_manager", "purchase_approver", "vendor_bill_creator"]},
     {"module": "Sitio web", "roles": ["website_editor", "publisher"]},
     {"module": "Blog", "roles": ["blog_editor", "blog_publisher", "blog_scheduler"]},
+    {"module": "Activos de información", "roles": ["asset_viewer", "asset_editor", "asset_archiver"]},
     {"module": "Acceso general", "roles": ["viewer", "administrator"]},
 ]
 

@@ -9,6 +9,7 @@ This file tracks engineering scope and decisions. It is not a compliance stateme
 ## Product scope
 
 - Read and search Odoo projects, tasks, website pages, and blog posts.
+- Read, create, update, and archive the `xopgi_sam` information asset register (Odoo 19) so a caller can load it from a spreadsheet; loading logic stays in the caller.
 - Create and update projects and tasks through named tools and field allowlists.
 - Edit page content separately from explicit publish and unpublish actions.
 - Authenticate individual MCP users and assign tool roles.
@@ -22,6 +23,7 @@ This file tracks engineering scope and decisions. It is not a compliance stateme
 - Blog translations use active website languages. HTML content uses Odoo's term-level translation APIs so target-language changes preserve the primary content; public image covers are restricted to PNG, JPEG, or WebP up to 5 MB.
 - Blog create/update and translation accept the content generator's marked text; `odoo_mcp/marked_text.py` converts it to plain HTML with a fixed rule and pairs translated blocks with Odoo terms by position (Odoo tasks 162 and 164).
 - `schedule_blog_post` is available to `blog_scheduler`; it writes an explicit future `published_date` and sets `is_published=True`. Odoo sends its new-post notification to blog followers immediately when scheduling.
+- Information asset tools live in `odoo_mcp/assets.py` (roles `asset_viewer`, `asset_editor`, `asset_archiver`). They are limited to `is_software_asset` assets and `sam_is_software_category` categories, validate `values` against a field allowlist and `fields_get`, and check every relation ID against its scope. All 25 asset and 8 category fields from the task exist and are writable in the module's 19.0 branch. A sent `sam_next_review_date` is kept at creation (verified live; `create_information_asset` re-writes it if a recompute ever replaces it). The module's category `write()` calls `with_context(ASSET_CTX)` with a positional dict, which drops `lang`, so `update_information_asset_category` writes translatable texts through `update_field_translations` instead. Verified live on a disposable `xopgi_sam` demo database over JSON-2 and XML-RPC (`tests/test_assets_live.py`).
 - Bearer-token users, role-to-tool access control, token rotation/revocation, and a local admin page.
 - Add, edit, credential-test, deactivate, and reactivate Odoo connections from the local admin page; create/update re-test credentials server-side before persisting, and keys persist outside the source tree.
 - Per-user allowlists for configured Odoo instances, editable in the local admin page.

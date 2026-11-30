@@ -1,0 +1,338 @@
+import pytest
+
+from odoo_mcp.assets import ASSET_FIELDS, AssetToolError
+from odoo_mcp.auth import ROLE_TOOLS, MCPUser, current_mcp_user
+from odoo_mcp.config import OdooInstance
+from odoo_mcp.server import create_server
+
+SELECTION = [["in_use", "In Use"], ["retired", "Retired"]]
+
+ASSET_META = {
+    "sam_asset_code": {"type": "char"},
+    "name": {"type": "char"},
+    "category_id": {"type": "many2one", "relation": "maintenance.equipment.category"},
+    "note": {"type": "html"},
+    "url": {"type": "char"},
+    "sam_deployment_model": {"type": "selection", "selection": [["saas", "SaaS"]]},
+    "sam_sourcing": {"type": "selection", "selection": [["purchased", "Purchased"]]},
+    "owner_user_id": {"type": "many2one", "relation": "res.users"},
+    "sam_owner_partner_id": {"type": "many2one", "relation": "res.partner"},
+    "technician_user_id": {"type": "many2one", "relation": "res.users"},
+    "partner_id": {"type": "many2one", "relation": "res.partner"},
+    "sam_processor_id": {"type": "many2one", "relation": "res.partner"},
+    "sam_last_review_date": {"type": "date"},
+    "sam_next_review_date": {"type": "date"},
+    "sam_classification": {"type": "selection", "selection": [["internal", "Internal"]]},
+    "sam_access_method": {"type": "selection", "selection": [["sso", "SSO"]]},
+    "sam_credentials_location": {"type": "char"},
+    "sam_mfa": {"type": "selection", "selection": [["yes", "Yes"]]},
+    "sam_risk_level": {"type": "selection", "selection": [["low", "Low"]]},
+    "sam_lifecycle_state": {"type": "selection", "selection": SELECTION, "string": "Lifecycle"},
+    "sam_personal_data_category_ids": {"type": "many2many", "relation": "xopgi.sam.personal.data.category"},
+    "sam_legal_basis": {"type": "selection", "selection": [["contract", "Contract"]]},
+    "sam_data_location": {"type": "selection", "selection": [["eu", "EU"]]},
+    "sam_retention_period": {"type": "char"},
+    "sam_expiry_action": {"type": "text"},
+    "sam_asset_type": {"type": "selection", "readonly": True, "selection": []},
+}
+CATEGORY_META = {
+    "name": {"type": "char", "translate": True},
+    "sam_asset_type": {"type": "selection", "selection": [["cloud_service", "Cloud service"]], "string": "Asset Type"},
+    "note": {"type": "html"},
+    "sam_default_classification": {"type": "selection", "selection": [["internal", "Internal"]]},
+    "sam_review_interval_months": {"type": "integer"},
+    "sam_default_retention_period": {"type": "char"},
+    "sam_default_expiry_action": {"type": "text"},
+    "sam_normative_reference": {"type": "char"},
+}
+
+
+class FakeOdoo:
+    """In-memory Odoo with the records each test sets in ``data``."""
+
+    calls: list = []
+    data: dict = {}
+
+    def __init__(self, instance, company=None, **kwargs):
+        self.instance = instance
+
+    async def close(self):
+        pass
+
+    async def fields_get(self, model, attributes=None):
+        return {"maintenance.equipment": ASSET_META, "maintenance.equipment.category": CATEGORY_META}[model]
+
+    def _matches(self, model, row, domain):
+        for cond in domain:
+            field, op, value = cond
+            if op == "in" and row.get(field) not in value:
+                return False
+            if op == "=" and row.get(field) != value:
+                return False
+            if op == "=ilike":
+                lang = self.context.get("lang", "en_US")
+                names = row.get("names", {})
+                if names.get(lang, names.get("en_US", "")).lower() != value.replace("\\", "").lower():
+                    return False
+        return True
+
+    async def search_read(self, model, domain, fields, limit, order="id desc", context=None, offset=0):
+        self.context = context or {}
+        FakeOdoo.calls.append(("search_read", model, domain, context))
+        rows = [r for r in FakeOdoo.data.get(model, []) if self._matches(model, r, domain)]
+        lang = self.context.get("lang", "en_US")
+        out = []
+        for row in rows[offset:offset + limit]:
+            item = {f: row.get(f) for f in fields}
+            if "names" in row and "name" in fields:
+                item["name"] = row["names"].get(lang, row["names"]["en_US"])
+            out.append(item)
+        return out
+
+    async def read(self, model, record_id, fields, context=None):
+        FakeOdoo.calls.append(("read", model, record_id, context))
+        for row in FakeOdoo.data.get(model, []):
+            if row["id"] == record_id:
+                return {f: row.get(f) for f in fields}
+        raise AssertionError(f"missing {model} {record_id}")
+
+    async def create(self, model, values, context=None):
+        FakeOdoo.calls.append(("create", model, values, context))
+        record = dict(values, id=900)
+        record.setdefault("sam_asset_code", "AST-001")
+        FakeOdoo.data.setdefault(model, []).append(record)
+        return 900
+
+    async def write(self, model, record_id, values, context=None):
+        FakeOdoo.calls.append(("write", model, record_id, values, context))
+        return True
+
+    async def update_field_translations(self, model, record_id, field, translations, source_lang=None):
+        FakeOdoo.calls.append(("translate", model, record_id, field, translations))
+        return True
+
+
+@pytest.fixture
+def odoo(monkeypatch):
+    FakeOdoo.calls = []
+    FakeOdoo.data = {
+        "maintenance.equipment": [
+            {"id": 1, "is_software_asset": True, "active": True, "name": "Vault"},
+            {"id": 2, "is_software_asset": False, "active": True, "name": "Printer"},
+        ],
+        "maintenance.equipment.category": [
+            {"id": 10, "sam_is_software_category": True, "names": {"en_US": "Cloud services", "es_ES": "Servicios en la nube"}},
+            {"id": 11, "sam_is_software_category": False, "names": {"en_US": "Machines"}},
+        ],
+        "res.users": [{"id": 5, "share": False, "name": "Admin"}, {"id": 6, "share": True, "name": "Portal"}],
+        "res.partner": [{"id": 7, "name": "Vendor"}],
+        "xopgi.sam.personal.data.category": [{"id": 3, "name": "Contact data"}],
+        "res.lang": [{"id": 1, "code": "es_ES"}],
+    }
+    monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
+    return FakeOdoo
+
+
+def tools_for(role="asset_editor"):
+    server = create_server({"demo": OdooInstance("demo", "https://odoo.example.test")})
+    tools = {tool.name: tool.fn for tool in server._tool_manager.list_tools()}
+    user = MCPUser(role, "digest", frozenset({role}), frozenset({"demo"}))
+    return tools, user
+
+
+async def call(tool, role="asset_editor", **kwargs):
+    tools, user = tools_for(role)
+    token = current_mcp_user.set(user)
+    try:
+        return await tools[tool](instance="demo", ctx=None, **kwargs)
+    finally:
+        current_mcp_user.reset(token)
+
+
+def writes(model=None):
+    return [c for c in FakeOdoo.calls if c[0] in {"create", "write", "translate"} and (model is None or c[1] == model)]
+
+
+@pytest.mark.asyncio
+async def test_create_asset_converts_allowed_values_and_sets_software_flag(odoo):
+    result = await call("create_information_asset", values={
+        "name": " Vault ", "category_id": 10, "owner_user_id": 5, "partner_id": 7,
+        "sam_lifecycle_state": "in_use", "sam_personal_data_category_ids": [3],
+        "sam_last_review_date": "2026-01-15", "sam_credentials_location": None,
+    })
+    create = writes()[0]
+    assert create[1] == "maintenance.equipment"
+    assert create[2] == {
+        "name": "Vault", "category_id": 10, "owner_user_id": 5, "partner_id": 7,
+        "sam_lifecycle_state": "in_use", "sam_personal_data_category_ids": [[6, 0, [3]]],
+        "sam_last_review_date": "2026-01-15", "sam_credentials_location": False,
+        "is_software_asset": True,
+    }
+    assert create[3] == {"default_is_software_asset": True}
+    assert result == {"asset_id": 900, "sam_asset_code": "AST-001", "sam_next_review_date": None}
+
+
+@pytest.mark.asyncio
+async def test_create_asset_rewrites_next_review_date_if_odoo_replaced_it(odoo):
+    original_create = FakeOdoo.create
+
+    async def recomputing_create(self, model, values, context=None):
+        record_id = await original_create(self, model, values, context)
+        FakeOdoo.data[model][-1]["sam_next_review_date"] = "2027-01-15"
+        return record_id
+
+    odoo.create = recomputing_create
+    try:
+        result = await call("create_information_asset",
+                            values={"name": "Vault", "sam_next_review_date": "2030-12-31"})
+    finally:
+        odoo.create = original_create
+    assert writes()[-1][:4] == ("write", "maintenance.equipment", 900, {"sam_next_review_date": "2030-12-31"})
+    assert result["sam_next_review_date"] == "2030-12-31"
+
+
+@pytest.mark.parametrize("values, code", [
+    ({"name": "X", "is_software_asset": False}, "unknown_field"),
+    ({"name": "X", "sam_asset_type": "cloud_service"}, "unknown_field"),
+    ({"name": "X", "sam_lifecycle_state": "In Use"}, "invalid_selection"),
+    ({"name": "X", "sam_last_review_date": "15/01/2026"}, "invalid_date"),
+    ({"name": "X", "category_id": "Cloud services"}, "invalid_value"),
+    ({"name": "X", "sam_personal_data_category_ids": 3}, "invalid_value"),
+    ({"name": "X", "category_id": 11}, "invalid_relation"),
+    ({"name": "X", "owner_user_id": 6}, "invalid_relation"),
+    ({"name": "X", "partner_id": 99}, "invalid_relation"),
+    ({"category_id": 10}, "invalid_value"),
+])
+@pytest.mark.asyncio
+async def test_create_asset_rejects_invalid_values_before_writing(odoo, values, code):
+    with pytest.raises(AssetToolError) as error:
+        await call("create_information_asset", values=values)
+    assert error.value.code == code
+    assert str(error.value).startswith(f"{code}: ")
+    assert writes() == []
+
+
+@pytest.mark.asyncio
+async def test_unavailable_field_is_reported(odoo, monkeypatch):
+    monkeypatch.delitem(ASSET_META, "sam_mfa")
+    with pytest.raises(AssetToolError, match="field_unavailable"):
+        await call("create_information_asset", values={"name": "X", "sam_mfa": "yes"})
+
+
+@pytest.mark.asyncio
+async def test_update_and_archive_only_touch_software_assets(odoo):
+    for tool, kwargs in (("update_information_asset", {"values": {"name": "Paper"}}),
+                         ("get_information_asset", {})):
+        with pytest.raises(AssetToolError, match="out_of_scope"):
+            await call(tool, asset_id=2, **kwargs)
+    with pytest.raises(AssetToolError, match="out_of_scope"):
+        await call("archive_information_asset", role="asset_archiver", asset_id=2)
+    assert writes() == []
+
+    assert await call("update_information_asset", asset_id=1,
+                      values={"sam_personal_data_category_ids": [], "owner_user_id": None}) == {"updated": True}
+    assert await call("archive_information_asset", role="asset_archiver", asset_id=1) == {
+        "asset_id": 1, "active": False}
+    assert [w[2:4] for w in writes()] == [
+        (1, {"sam_personal_data_category_ids": [[6, 0, []]], "owner_user_id": False}),
+        (1, {"active": False}),
+    ]
+    assert all(w[4]["default_is_software_asset"] for w in writes())
+
+
+@pytest.mark.asyncio
+async def test_search_assets_always_limits_to_software_assets(odoo):
+    await call("search_information_assets", role="asset_viewer", asset_code="AST-001",
+               lifecycle_state="in_use", include_archived=True)
+    _, model, domain, context = FakeOdoo.calls[-1]
+    assert model == "maintenance.equipment"
+    assert domain == [["is_software_asset", "=", True], ["sam_asset_code", "=", "AST-001"],
+                      ["sam_lifecycle_state", "=", "in_use"]]
+    assert context == {"default_is_software_asset": True, "active_test": False}
+    with pytest.raises(AssetToolError, match="invalid_selection"):
+        await call("search_information_assets", role="asset_viewer", lifecycle_state="bogus")
+
+
+@pytest.mark.asyncio
+async def test_category_search_matches_in_both_languages_and_stays_in_scope(odoo):
+    result = await call("search_information_asset_categories", role="asset_viewer",
+                        name="servicios EN LA nube", lang="es_ES")
+    assert result == [{
+        "id": 10, "name": "Cloud services", "sam_asset_type": None, "sam_review_interval_months": None,
+        "names": {"en_US": "Cloud services", "es_ES": "Servicios en la nube"},
+        "matched_langs": ["es_ES"],
+    }]
+    name_searches = [c for c in FakeOdoo.calls if c[0] == "search_read" and any(
+        cond[1] == "=ilike" for cond in c[2])]
+    assert [c[3]["lang"] for c in name_searches] == ["en_US", "es_ES"]
+    assert all(["sam_is_software_category", "=", True] in c[2] for c in name_searches)
+
+    assert await call("search_information_asset_categories", role="asset_viewer", name="Machines") == []
+
+
+@pytest.mark.asyncio
+async def test_category_writes_use_the_requested_language(odoo):
+    await call("update_information_asset_category", category_id=10, lang="es_ES",
+               values={"name": "Servicios cloud", "sam_review_interval_months": 6})
+    await call("create_information_asset_category", lang="es_ES", values={"name": "Bóveda"})
+    await call("update_information_asset_category", category_id=10, values={"name": "Cloud"})
+    assert writes() == [
+        ("write", "maintenance.equipment.category", 10, {"sam_review_interval_months": 6}, None),
+        ("translate", "maintenance.equipment.category", 10, "name", {"es_ES": "Servicios cloud"}),
+        ("create", "maintenance.equipment.category",
+         {"name": "Bóveda", "sam_is_software_category": True}, {"lang": "es_ES"}),
+        ("translate", "maintenance.equipment.category", 10, "name", {"en_US": "Cloud"}),
+    ]
+    with pytest.raises(AssetToolError, match="out_of_scope"):
+        await call("update_information_asset_category", category_id=11, values={"name": "X"})
+    with pytest.raises(AssetToolError, match="invalid_value"):
+        await call("update_information_asset_category", category_id=10, lang="de_DE", values={"name": "X"})
+    with pytest.raises(AssetToolError, match="unknown_field"):
+        await call("update_information_asset_category", category_id=10,
+                   values={"sam_is_software_category": False})
+
+
+@pytest.mark.asyncio
+async def test_options_list_selection_values_and_lookups(odoo):
+    result = await call("list_information_asset_options", role="asset_viewer")
+    assert result["asset_fields"]["sam_lifecycle_state"] == {
+        "label": "Lifecycle", "values": [{"value": "in_use", "label": "In Use"},
+                                         {"value": "retired", "label": "Retired"}]}
+    assert "sam_asset_type" not in result["asset_fields"]
+    assert result["category_fields"]["sam_asset_type"]["values"] == [
+        {"value": "cloud_service", "label": "Cloud service"}]
+    assert result["personal_data_categories"] == [{"id": 3, "name": "Contact data"}]
+    assert {"technology_types", "client_platforms"} <= result.keys()
+
+
+@pytest.mark.asyncio
+async def test_user_search_returns_internal_users_only(odoo):
+    assert await call("search_information_asset_users", role="asset_viewer") == [{"id": 5, "name": "Admin"}]
+
+
+READ_TOOLS = {"search_information_assets", "get_information_asset", "search_information_asset_categories",
+              "list_information_asset_options", "search_information_asset_users"}
+EDIT_TOOLS = {"create_information_asset", "update_information_asset",
+              "create_information_asset_category", "update_information_asset_category"}
+ARCHIVE_TOOLS = {"archive_information_asset", "unarchive_information_asset"}
+
+
+def test_asset_roles():
+    assert ROLE_TOOLS["asset_viewer"] - {"list_companies"} == READ_TOOLS
+    assert ROLE_TOOLS["asset_editor"] - {"list_companies"} == READ_TOOLS | EDIT_TOOLS
+    assert ROLE_TOOLS["asset_archiver"] - {"list_companies"} == ARCHIVE_TOOLS
+    assert READ_TOOLS | EDIT_TOOLS | ARCHIVE_TOOLS <= ROLE_TOOLS["administrator"]
+    for role in set(ROLE_TOOLS) - {"asset_viewer", "asset_editor", "asset_archiver", "administrator"}:
+        assert not ROLE_TOOLS[role] & (READ_TOOLS | EDIT_TOOLS | ARCHIVE_TOOLS), role
+
+
+@pytest.mark.asyncio
+async def test_viewer_cannot_write_assets(odoo):
+    with pytest.raises(PermissionError):
+        await call("create_information_asset", role="asset_viewer", values={"name": "X"})
+    with pytest.raises(PermissionError):
+        await call("archive_information_asset", role="asset_editor", asset_id=1)
+
+
+def test_asset_field_allowlist_matches_task():
+    assert len(ASSET_FIELDS) == 25 and "is_software_asset" not in ASSET_FIELDS

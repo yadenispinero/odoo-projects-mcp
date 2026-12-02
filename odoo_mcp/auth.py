@@ -83,6 +83,7 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
     "asset_editor": frozenset({
         "search_information_assets", "get_information_asset", "search_information_asset_categories",
         "list_information_asset_options", "search_information_asset_users",
+        "search_information_asset_employees",
         "create_information_asset", "update_information_asset",
         "create_information_asset_category", "update_information_asset_category",
     }),

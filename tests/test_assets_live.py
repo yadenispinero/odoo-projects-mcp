@@ -78,14 +78,15 @@ async def test_asset_register_round_trip(api_type, secret):
         assert category["id"] == category_id and "es_ES" in category["matched_langs"]
 
         users = await call("search_information_asset_users", query=USER[:3])
-        owner_id = users[0]["id"]
+        # With hr_maintenance the owner comes from the assigned employee (see the test below).
+        owner = {} if "equipment_assign_to" in options["asset_fields"] else {"owner_user_id": users[0]["id"]}
         personal = [options["personal_data_categories"][0]["id"]]
 
         # Explicit next review date is kept.
         code = f"MCPT-{suffix}"
         created = await call("create_information_asset", values={
             "name": f"MCP live asset {suffix}", "sam_asset_code": code, "category_id": category_id,
-            "owner_user_id": owner_id, "sam_lifecycle_state": lifecycle[0],
+            **owner, "sam_lifecycle_state": lifecycle[0],
             "sam_personal_data_category_ids": personal,
             "sam_last_review_date": "2026-01-15", "sam_next_review_date": "2030-12-31",
             "sam_credentials_location": "Password manager > test entry",
@@ -131,13 +132,12 @@ async def test_asset_register_round_trip(api_type, secret):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_type, secret", TRANSPORTS)
 async def test_asset_maintenance_fields_and_owner(api_type, secret):
-    """Part A: the new maintenance fields, and the owner-via-employee mechanism.
+    """The maintenance fields of an asset, and how its owner is set.
 
-    Skips gracefully when the disposable database does not ship the fields (for
-    example when hr_maintenance is not installed)."""
+    Without hr_maintenance, owner_user_id is written directly. With it (e.g. sam19hr),
+    Odoo computes owner_user_id from the assigned employee and refuses a direct write."""
     tools = _tools(api_type, secret)
-    user = MCPUser("tester", "digest", frozenset({
-        "asset_editor", "asset_archiver", "asset_maintenance_editor"}), frozenset({"assets"}))
+    user = MCPUser("tester", "digest", frozenset({"asset_editor", "asset_archiver"}), frozenset({"assets"}))
     token = current_mcp_user.set(user)
     suffix = uuid.uuid4().hex[:8].upper()
 
@@ -146,56 +146,47 @@ async def test_asset_maintenance_fields_and_owner(api_type, secret):
 
     try:
         options = await call("list_information_asset_options")
-        team_ids = [t["id"] for t in options.get("maintenance_teams", [])]
-        category_id = (await call("create_information_asset_category", lang="es_ES", values={
+        assert options["maintenance_teams"]
+        category_id = (await call("create_information_asset_category", values={
             "name": f"MCP field cat {suffix}",
-            "sam_asset_type": [v["value"] for v in options["category_fields"]["sam_asset_type"]["values"]][0],
+            "sam_asset_type": options["category_fields"]["sam_asset_type"]["values"][0]["value"],
         }))["category_id"]
-
-        # Part A: the new maintenance fields (skip if the database lacks them).
-        try:
-            created = await call("create_information_asset", values={
-                "name": f"MCP field asset {suffix}", "category_id": category_id,
-                "effective_date": "2026-01-01", "warranty_date": "2028-01-01",
-                "scrap_date": None, "sam_expiry_date": "2027-04-30", "cost": 1200.5,
-                "serial_no": "SN-LIVE", "model": "X2000", "partner_ref": "V-9",
-                "maintenance_team_id": team_ids[0] if team_ids else None,
-                "sam_ai_risk_category": "high", "sam_ai_role": "provider",
-            })
-        except AssetToolError as exc:
-            if exc.code == "field_unavailable":
-                pytest.skip("new asset fields not present in this database")
-            raise
-        asset_id = created["asset_id"]
-
+        values = {
+            "name": f"MCP field asset {suffix}", "category_id": category_id,
+            "effective_date": "2026-01-01", "warranty_date": "2028-01-01", "scrap_date": None,
+            "sam_expiry_date": "2027-04-30", "cost": 1200.5, "serial_no": f"SN-{suffix}",
+            "model": "X2000", "partner_ref": "V-9", "maintenance_team_id": options["maintenance_teams"][0]["id"],
+            "technology_type_id": options["technology_types"][0]["id"],
+            "implementation_type_id": options["client_platforms"][0]["id"],
+            "sam_ai_risk_category": options["asset_fields"]["sam_ai_risk_category"]["values"][0]["value"],
+            "sam_ai_role": options["asset_fields"]["sam_ai_role"]["values"][0]["value"],
+        }
+        asset_id = (await call("create_information_asset", values=values))["asset_id"]
         asset = await call("get_information_asset", asset_id=asset_id)
-        assert asset["effective_date"] == "2026-01-01"
-        assert asset["warranty_date"] == "2028-01-01"
-        assert asset["sam_expiry_date"] == "2027-04-30"
-        assert asset["cost"] == 1200.5
-        assert asset["serial_no"] == "SN-LIVE"
-        assert asset["model"] == "X2000"
-        assert asset["partner_ref"] == "V-9"
-        assert asset["sam_ai_role"] == "provider"
+        for field, value in values.items():
+            got = asset[field][0] if isinstance(asset[field], list) and field.endswith("_id") else asset[field]
+            assert got == (value if value is not None else False), field
+        await call("update_information_asset", asset_id=asset_id, values={"cost": None, "sam_expiry_date": None})
+        asset = await call("get_information_asset", asset_id=asset_id)
+        assert asset["cost"] == 0 and asset["sam_expiry_date"] is False
 
-        # Part A owner: owner_user_id is computed from the employee by hr_maintenance,
-        # so it is set through the employee and cannot be written directly.
-        try:
-            employees = await call("search_information_asset_employees", query="")
-        except AssetToolError:
-            employees = []
-        if employees:
-            emp = await call("create_information_asset", values={
-                "name": f"MCP emp asset {suffix}", "category_id": category_id,
-                "effective_date": "2026-01-01", "equipment_assign_to": "employee",
-                "employee_id": employees[0]["id"],
-            })
-            owned = await call("get_information_asset", asset_id=emp["asset_id"])
-            assert owned["owner_user_id"] and owned["owner_user_id"][0] == employees[0]["user_id"]
+        users = await call("search_information_asset_users", query=USER[:3])
+        hr_maintenance = "equipment_assign_to" in options["asset_fields"]
+        if not hr_maintenance:
+            await call("update_information_asset", asset_id=asset_id, values={"owner_user_id": users[0]["id"]})
+            assert (await call("get_information_asset", asset_id=asset_id))["owner_user_id"][0] == users[0]["id"]
+        else:
+            employees = [e for e in await call("search_information_asset_employees") if e["user_id"]]
+            assert employees, "the disposable database needs an employee linked to a user"
+            employee = employees[0]
+            await call("update_information_asset", asset_id=asset_id,
+                       values={"equipment_assign_to": "employee", "employee_id": employee["id"]})
+            owned = await call("get_information_asset", asset_id=asset_id)
+            assert owned["employee_id"][0] == employee["id"]
+            assert owned["owner_user_id"][0] == employee["user_id"][0]
             with pytest.raises(AssetToolError, match="hr_maintenance"):
-                await call("create_information_asset", values={
-                    "name": f"MCP direct owner {suffix}", "category_id": category_id,
-                    "owner_user_id": employees[0]["user_id"]})
+                await call("update_information_asset", asset_id=asset_id,
+                           values={"owner_user_id": users[0]["id"]})
         await call("archive_information_asset", asset_id=asset_id)
     finally:
         current_mcp_user.reset(token)
@@ -204,10 +195,11 @@ async def test_asset_maintenance_fields_and_owner(api_type, secret):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("api_type, secret", TRANSPORTS)
 async def test_maintenance_request_lifecycle(api_type, secret):
-    """Part B: the software-asset maintenance request tools end to end."""
+    """Maintenance requests of an asset: dates, stages, close_date, recurrence and archive."""
     tools = _tools(api_type, secret)
     user = MCPUser("tester", "digest", frozenset({
-        "asset_maintenance_editor", "asset_maintenance_archiver", "asset_viewer"}), frozenset({"assets"}))
+        "asset_editor", "asset_archiver", "asset_maintenance_editor", "asset_maintenance_archiver",
+    }), frozenset({"assets"}))
     token = current_mcp_user.set(user)
     suffix = uuid.uuid4().hex[:8].upper()
 
@@ -215,44 +207,66 @@ async def test_maintenance_request_lifecycle(api_type, secret):
         return await tools[tool](instance="assets", ctx=None, **kwargs)
 
     try:
-        # The maintenance module must be present.
-        try:
-            teams = await call("list_maintenance_teams")
-        except AssetToolError as exc:
-            pytest.skip(f"maintenance module not available: {exc}")
-        assert teams
-
-        category_id = (await call("create_information_asset_category", lang="es_ES", values={
+        options = await call("list_information_asset_options")
+        category_id = (await call("create_information_asset_category", values={
             "name": f"MCP req cat {suffix}",
-            "sam_asset_type": [v["value"] for v in (await call("list_information_asset_options"))
-                               ["category_fields"]["sam_asset_type"]["values"]][0],
+            "sam_asset_type": options["category_fields"]["sam_asset_type"]["values"][0]["value"],
         }))["category_id"]
-        # create_information_asset always sets is_software_asset, so this asset is in scope.
         asset_id = (await call("create_information_asset", values={
             "name": f"MCP req asset {suffix}", "category_id": category_id}))["asset_id"]
 
-        request_id = (await call("create_asset_maintenance_request", values={
-            "name": f"MCP request {suffix}", "equipment_id": asset_id,
+        preventive = (await call("create_asset_maintenance_request", values={
+            "name": f"MCP preventive {suffix}", "equipment_id": asset_id,
             "maintenance_type": "preventive", "recurring_maintenance": True,
-            "repeat_interval": "months", "repeat_unit": 1,
-            "schedule_date": "2026-06-01 09:00:00"}))["request_id"]
+            "repeat_interval": 1, "repeat_unit": "month", "repeat_type": "forever",
+            "schedule_date": "2026-06-01 09:00:00", "request_date": "2027-02-01"}))["request_id"]
+        corrective = (await call("create_asset_maintenance_request", values={
+            "name": f"MCP corrective {suffix}", "equipment_id": asset_id,
+            "maintenance_type": "corrective", "request_date": "2026-03-10"}))["request_id"]
 
-        # Only software-asset requests are returned; the new one is scoped to this asset.
-        [hit] = await call("search_asset_maintenance_requests", asset_id=asset_id)
-        assert hit["id"] == request_id
-        assert hit["is_software_asset"] is True
+        found = await call("search_asset_maintenance_requests", asset_id=asset_id)
+        assert {r["id"] for r in found} == {preventive, corrective}
+        assert all(r["archive"] is False for r in found)
+        # schedule_date wins over request_date; date_to includes the whole day.
+        june = await call("search_asset_maintenance_requests", asset_id=asset_id,
+                          date_from="2026-06-01", date_to="2026-06-01")
+        assert [r["id"] for r in june] == [preventive]
+        assert await call("search_asset_maintenance_requests", asset_id=asset_id,
+                          date_from="2027-02-01", date_to="2027-02-01") == []
+        march = await call("search_asset_maintenance_requests", asset_id=asset_id,
+                           date_from="2026-03-01", date_to="2026-03-31")
+        assert [r["id"] for r in march] == [corrective]
 
         stages = await call("list_maintenance_stages")
-        done_stage = next((s["id"] for s in stages if s.get("done")), stages[0]["id"])
-        result = await call("set_asset_maintenance_request_stage", request_id=request_id,
-                            stage_id=done_stage)
-        assert result["request_id"] == request_id
-        assert result["stage_id"] == done_stage
-        assert result["done"] is True
+        done_stage = next(s["id"] for s in stages if s["done"])
+        open_stage = next(s["id"] for s in stages if not s["done"])
+        await call("set_asset_maintenance_request_kanban_state", request_id=preventive, kanban_state="blocked")
 
-        await call("archive_asset_maintenance_request", request_id=request_id)
-        await call("unarchive_asset_maintenance_request", request_id=request_id)
-        # A viewer can read but not create a request.
-        assert await call("get_asset_maintenance_request", request_id=request_id)["id"] == request_id
+        closed = await call("set_asset_maintenance_request_stage", request_id=preventive, stage_id=done_stage)
+        assert closed["done"] is True and closed["close_date"]
+        assert closed["kanban_state"] == "normal"
+        next_id = closed["next_request_id"]
+        assert next_id and next_id > corrective
+        following = await call("get_asset_maintenance_request", request_id=next_id)
+        assert following["schedule_date"] == "2026-07-01 09:00:00"
+        assert following["done"] is False and following["equipment_id"][0] == asset_id
+
+        reopened = await call("set_asset_maintenance_request_stage", request_id=preventive, stage_id=open_stage)
+        assert reopened["done"] is False and reopened["close_date"] is False
+        assert reopened["next_request_id"] is None
+        fixed = await call("set_asset_maintenance_request_stage", request_id=corrective, stage_id=done_stage)
+        assert fixed["done"] is True and fixed["next_request_id"] is None
+
+        assert (await call("archive_asset_maintenance_request", request_id=next_id))["archive"] is True
+        archived = await call("get_asset_maintenance_request", request_id=next_id)
+        assert archived["archive"] is True and archived["recurring_maintenance"] is False
+        visible = {r["id"] for r in await call("search_asset_maintenance_requests", asset_id=asset_id)}
+        assert next_id not in visible
+        everything = await call("search_asset_maintenance_requests", asset_id=asset_id, include_archived=True)
+        assert next_id in {r["id"] for r in everything}
+        assert (await call("unarchive_asset_maintenance_request", request_id=next_id))["archive"] is False
+        for request_id in (preventive, corrective, next_id):
+            await call("archive_asset_maintenance_request", request_id=request_id)
+        await call("archive_information_asset", asset_id=asset_id)
     finally:
         current_mcp_user.reset(token)

@@ -32,7 +32,7 @@ MAINTENANCE_TEAM_MODEL = "maintenance.team"
 HR_EMPLOYEE_MODEL = "hr.employee"
 HR_DEPARTMENT_MODEL = "hr.department"
 REQUEST_MODEL = "maintenance.request"
-STAGE_MODEL = "maintenance.request.stage"
+STAGE_MODEL = "maintenance.stage"
 BASE_LANG = "en_US"
 MAX_LIMIT = 100
 
@@ -106,10 +106,10 @@ REQUEST_WRITE_FIELDS: tuple[str, ...] = (
     "employee_id",
 )
 REQUEST_READ_FIELDS = REQUEST_WRITE_FIELDS + (
-    "id", "done", "close_date", "duration", "stage_id", "kanban_state", "active",
+    "id", "done", "close_date", "duration", "stage_id", "kanban_state", "archive",
 )
 REQUEST_SEARCH_FIELDS = ["id", "name", "equipment_id", "stage_id", "maintenance_type", "done",
-                         "kanban_state", "schedule_date", "request_date", "active"]
+                         "kanban_state", "schedule_date", "request_date", "archive"]
 FIELD_ATTRIBUTES = ["type", "relation", "selection", "readonly", "string", "translate"]
 
 COMPANY_DESCRIPTION = (
@@ -159,6 +159,8 @@ def _ilike_exact(value: str) -> str:
 def _many2one_id(value: Any) -> int | None:
     if isinstance(value, (list, tuple)) and value and isinstance(value[0], int):
         return value[0]
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
     return None
 
 
@@ -232,7 +234,8 @@ def convert_values(values: Any, allowed: tuple[str, ...], metadata: dict[str, An
                 converted[field] = False
             elif isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
                 raise AssetToolError("invalid_value", f"{field} must be a non-negative number")
-            converted[field] = value
+            else:
+                converted[field] = value
         elif kind == "boolean":
             if value is None:
                 converted[field] = False
@@ -286,18 +289,35 @@ def effective_asset_fields(metadata: dict[str, Any]) -> list[str]:
     return [field for field in ASSET_FIELDS if field in present]
 
 
-def _maintenance_date_domain(date_from: str | None, date_to: str | None) -> list:
-    """Filter a request by schedule_date, or request_date when it has none.
+def _and(conditions: list) -> list:
+    return ["&"] * (len(conditions) - 1) + conditions
 
-    The request's effective date is schedule_date when present and request_date
-    otherwise, so a record is in range when that field is between the bounds.
+
+def _maintenance_date_domain(date_from: str | None, date_to: str | None) -> list:
+    """Filter a request by schedule_date, or by request_date only when it has no schedule_date.
+
+    Bounds are inclusive YYYY-MM-DD dates. schedule_date is a datetime (UTC), so the upper
+    bound is compared with the end of that day.
     """
-    domain: list = []
-    if date_from:
-        domain += ["|", ["schedule_date", ">=", date_from], ["request_date", ">=", date_from]]
-    if date_to:
-        domain += ["|", ["schedule_date", "<=", date_to], ["request_date", "<=", date_to]]
-    return domain
+    for label, value in (("date_from", date_from), ("date_to", date_to)):
+        if value is not None:
+            try:
+                if not isinstance(value, str) or len(value) != 10:
+                    raise ValueError
+                date.fromisoformat(value)
+            except ValueError:
+                raise AssetToolError("invalid_date", f"{label} must use YYYY-MM-DD format") from None
+    if date_from is None and date_to is None:
+        return []
+    scheduled: list = [["schedule_date", "!=", False]]
+    requested: list = [["schedule_date", "=", False]]
+    if date_from is not None:
+        scheduled.append(["schedule_date", ">=", f"{date_from} 00:00:00"])
+        requested.append(["request_date", ">=", date_from])
+    if date_to is not None:
+        scheduled.append(["schedule_date", "<=", f"{date_to} 23:59:59"])
+        requested.append(["request_date", "<=", date_to])
+    return ["|", *_and(scheduled), *_and(requested)]
 
 
 async def check_relations(api: OdooJson2, relations: dict[str, set[int]]) -> None:
@@ -633,10 +653,15 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
     async def request_metadata(api: OdooJson2) -> dict[str, Any]:
         return await api.fields_get(REQUEST_MODEL, FIELD_ATTRIBUTES)
 
+    async def request_read_fields(api: OdooJson2) -> list[str]:
+        # employee_id exists only with hr_maintenance: read only what the database has.
+        metadata = await request_metadata(api)
+        return [field for field in REQUEST_READ_FIELDS if field == "id" or field in metadata]
+
     async def require_request(api: OdooJson2, request_id: int) -> dict[str, Any]:
         try:
-            record = await api.read(REQUEST_MODEL, request_id, ["id", "is_software_asset", "active"],
-                                    context=dict(REQUEST_CONTEXT, active_test=False))
+            record = await api.read(REQUEST_MODEL, request_id, ["id", "is_software_asset", "archive"],
+                                    context=dict(REQUEST_CONTEXT))
         except Exception:
             raise AssetToolError("invalid_request", f"Request {request_id} does not exist")
         if not record.get("id") or not record.get("is_software_asset"):
@@ -682,7 +707,8 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         technical value (see list_information_asset_options), `done` by the closed flag.
         `date_from`/`date_to` filter by schedule_date, or request_date when there is none, and
         are inclusive (YYYY-MM-DD). Returns id, name, equipment_id, stage_id, maintenance_type,
-        done, kanban_state, schedule_date, request_date and active, ordered by schedule_date."""
+        done, kanban_state, schedule_date, request_date and archive, ordered by schedule_date.
+        Archived requests (archive = true) are left out unless include_archived is true."""
         require_tool_access("search_asset_maintenance_requests", instance)
         domain: list = [["is_software_asset", "=", True]]
         if asset_id is not None:
@@ -691,6 +717,9 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
             domain.append(["stage_id", "=", _positive_id(stage_id, "stage_id")])
         if done is not None:
             domain.append(["done", "=", done])
+        if not include_archived:
+            # maintenance.request has no `active` field: it archives with `archive`.
+            domain.append(["archive", "=", False])
         domain += _maintenance_date_domain(date_from, date_to)
         if maintenance_type is not None:
             api0 = target(instance, company)
@@ -708,8 +737,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         try:
             return await api.search_read(
                 REQUEST_MODEL, domain, REQUEST_SEARCH_FIELDS, limit,
-                "schedule_date desc, id desc", context=dict(
-                    REQUEST_CONTEXT, active_test=not include_archived), offset=offset,
+                "schedule_date desc, id desc", context=dict(REQUEST_CONTEXT), offset=offset,
             )
         finally:
             await api.close()
@@ -724,8 +752,8 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         api = target(instance, company)
         try:
             await require_request(api, request_id)
-            return await api.read(REQUEST_MODEL, request_id, list(REQUEST_READ_FIELDS),
-                                  context=dict(REQUEST_CONTEXT, active_test=False))
+            return await api.read(REQUEST_MODEL, request_id, await request_read_fields(api),
+                                  context=dict(REQUEST_CONTEXT))
         finally:
             await api.close()
 
@@ -780,7 +808,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
             await require_request(api, request_id)
             await check_relations(api, relations)
             return {"updated": await api.write(REQUEST_MODEL, request_id, converted,
-                                               context=dict(REQUEST_CONTEXT, active_test=False))}
+                                               context=dict(REQUEST_CONTEXT))}
         finally:
             await api.close()
 
@@ -792,37 +820,49 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         stage_id must be a real stage. Returns the resulting request's done, close_date,
         recurring_maintenance and schedule_date plus stage_id.
 
-        Behaviour depends on the stage: Odoo sets close_date when a done stage is reached, and a
-        recurring request that is closed creates its next occurrence; moving back to a non-done
-        stage reopens the request. next_request_id is returned when the recurrence created one
-        (the newest later-dated recurring request on the same asset)."""
+        Odoo behaviour (19.0): reaching a done stage sets close_date to today; moving back to a
+        non-done stage clears it. Every stage change resets kanban_state to normal. When a
+        preventive request with recurring_maintenance reaches a done stage, Odoo first creates the
+        next occurrence (schedule_date + repeat interval, default stage) and then closes this one;
+        its id is returned as next_request_id. Corrective or non-recurring requests create none."""
         require_tool_access("set_asset_maintenance_request_stage", instance)
         request_id = _positive_id(request_id, "request_id")
         stage_id = _positive_id(stage_id, "stage_id")
         api = target(instance, company)
         try:
             await require_request(api, request_id)
-            stages = await api.search_read(STAGE_MODEL, [["id", "=", stage_id]], ["id"], 1)
+            stages = await api.search_read(STAGE_MODEL, [["id", "=", stage_id]], ["id", "done"], 1)
             if not stages:
                 raise AssetToolError("invalid_relation", f"Stage {stage_id} does not exist")
+            before = await api.read(REQUEST_MODEL, request_id,
+                                    ["maintenance_type", "recurring_maintenance", "equipment_id"],
+                                    context=dict(REQUEST_CONTEXT))
+            may_recur = (stages[0].get("done") and before.get("maintenance_type") == "preventive"
+                         and before.get("recurring_maintenance"))
+            last_id = request_id
+            if may_recur:
+                newest = await api.search_read(REQUEST_MODEL, [["is_software_asset", "=", True]], ["id"], 1,
+                                               "id desc", context=dict(REQUEST_CONTEXT))
+                last_id = max(request_id, newest[0]["id"] if newest else 0)
             await api.write(REQUEST_MODEL, request_id, {"stage_id": stage_id},
-                            context=dict(REQUEST_CONTEXT, active_test=False))
-            result = await api.read(REQUEST_MODEL, request_id, list(REQUEST_READ_FIELDS),
-                                    context=dict(REQUEST_CONTEXT, active_test=False))
+                            context=dict(REQUEST_CONTEXT))
+            result = await api.read(REQUEST_MODEL, request_id, await request_read_fields(api),
+                                    context=dict(REQUEST_CONTEXT))
             response: dict[str, Any] = {
                 "request_id": request_id, "stage_id": stage_id,
                 "done": result.get("done"), "close_date": result.get("close_date"),
                 "recurring_maintenance": result.get("recurring_maintenance"),
-                "schedule_date": result.get("schedule_date"),
+                "schedule_date": result.get("schedule_date"), "kanban_state": result.get("kanban_state"),
+                "next_request_id": None,
             }
-            if result.get("recurring_maintenance") and result.get("schedule_date"):
-                equipment_id = result["equipment_id"][0] if isinstance(result["equipment_id"], list) else result["equipment_id"]
+            if may_recur:
+                # Only a request created by this write: same asset, newer than every request before it.
                 nexts = await api.search_read(
-                    REQUEST_MODEL, [["equipment_id", "=", equipment_id],
-                                    ["recurring_maintenance", "=", True],
-                                    ["schedule_date", ">", result["schedule_date"]]],
-                    ["id", "schedule_date"], 1, "schedule_date asc, id asc",
-                    context=dict(REQUEST_CONTEXT, active_test=False))
+                    REQUEST_MODEL, [["is_software_asset", "=", True],
+                                    ["equipment_id", "=", _many2one_id(before.get("equipment_id"))],
+                                    ["maintenance_type", "=", "preventive"],
+                                    ["id", ">", last_id]],
+                    ["id"], 1, "id asc", context=dict(REQUEST_CONTEXT))
                 if nexts:
                     response["next_request_id"] = nexts[0]["id"]
             return response
@@ -844,7 +884,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
                 raise AssetToolError("invalid_selection",
                                      f"kanban_state must be one of: {options}")
             await api.write(REQUEST_MODEL, request_id, {"kanban_state": kanban_state},
-                            context=dict(REQUEST_CONTEXT, active_test=False))
+                            context=dict(REQUEST_CONTEXT))
             return {"request_id": request_id, "kanban_state": kanban_state}
         finally:
             await api.close()
@@ -856,17 +896,22 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         api = target(instance, company)
         try:
             await require_request(api, request_id)
-            # maintenance.request uses the `archive` field, not `active`.
-            await api.write(REQUEST_MODEL, request_id, {"archive": active},
-                            context=dict(REQUEST_CONTEXT, active_test=False))
-            return {"request_id": request_id, "archive": active}
+            # maintenance.request uses the `archive` field (True = archived), not `active`.
+            # Like Odoo's own archive button, archiving also stops the recurrence.
+            values: dict[str, Any] = {"archive": not active}
+            if not active:
+                values["recurring_maintenance"] = False
+            await api.write(REQUEST_MODEL, request_id, values, context=dict(REQUEST_CONTEXT))
+            return {"request_id": request_id, "archive": not active}
         finally:
             await api.close()
 
     @mcp.tool()
     async def archive_asset_maintenance_request(instance: str, request_id: int, ctx: Context,
                                                 company: CompanyArg = None) -> dict[str, Any]:
-        """Archive a software asset maintenance request (requests are never deleted)."""
+        """Archive a software asset maintenance request (requests are never deleted). As Odoo's
+        archive button does, this also sets recurring_maintenance to false, so no next occurrence
+        is created; unarchiving does not turn it back on."""
         return await set_request_active("archive_asset_maintenance_request", instance, request_id, company, False)
 
     @mcp.tool()

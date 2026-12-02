@@ -34,6 +34,26 @@ ASSET_META = {
     "sam_retention_period": {"type": "char"},
     "sam_expiry_action": {"type": "text"},
     "sam_asset_type": {"type": "selection", "readonly": True, "selection": []},
+    # Part A: maintenance fields
+    "sam_expiry_date": {"type": "date", "tracking": True},
+    "warranty_date": {"type": "date"},
+    "effective_date": {"type": "date"},
+    "assign_date": {"type": "date"},
+    "scrap_date": {"type": "date"},
+    "cost": {"type": "float"},
+    "partner_ref": {"type": "char"},
+    "model": {"type": "char"},
+    "serial_no": {"type": "char"},
+    "maintenance_team_id": {"type": "many2one", "relation": "maintenance.team"},
+    "technology_type_id": {"type": "many2one", "relation": "xopgi.sam.technology.type"},
+    "implementation_type_id": {"type": "many2one", "relation": "xopgi.sam.implementation.type"},
+    "sam_ai_risk_category": {"type": "selection", "selection": [["low", "Low"], ["high", "High"]]},
+    "sam_ai_role": {"type": "selection", "selection": [["provider", "Provider"], ["consumer", "Consumer"]]},
+    # hr_maintenance owner (present only when that module is installed)
+    "equipment_assign_to": {"type": "selection",
+                            "selection": [["user", "User"], ["employee", "Employee"], ["department", "Department"]]},
+    "employee_id": {"type": "many2one", "relation": "hr.employee"},
+    "department_id": {"type": "many2one", "relation": "hr.department"},
 }
 CATEGORY_META = {
     "name": {"type": "char", "translate": True},
@@ -45,6 +65,30 @@ CATEGORY_META = {
     "sam_default_expiry_action": {"type": "text"},
     "sam_normative_reference": {"type": "char"},
 }
+REQUEST_META = {
+    "name": {"type": "char"}, "equipment_id": {"type": "many2one", "relation": "maintenance.equipment"},
+    "description": {"type": "text"}, "request_date": {"type": "datetime"},
+    "maintenance_type": {"type": "selection", "selection": [["corrective", "Corrective"], ["preventive", "Preventive"]]},
+    "priority": {"type": "selection", "selection": [["0", "0"], ["1", "1"], ["2", "2"], ["3", "3"]]},
+    "schedule_date": {"type": "datetime"}, "schedule_end": {"type": "datetime"},
+    "user_id": {"type": "many2one", "relation": "res.users"},
+    "maintenance_team_id": {"type": "many2one", "relation": "maintenance.team"},
+    "recurring_maintenance": {"type": "boolean"},
+    "repeat_interval": {"type": "selection", "selection": [["days", "Days"], ["months", "Months"]]},
+    "repeat_unit": {"type": "integer"},
+    "repeat_type": {"type": "selection", "selection": [["day", "Day"], ["month", "Month"]]},
+    "repeat_until": {"type": "date"}, "employee_id": {"type": "many2one", "relation": "hr.employee"},
+    "stage_id": {"type": "many2one", "relation": "maintenance.request.stage"},
+    "kanban_state": {"type": "selection", "selection": [["normal", "Normal"], ["blocked", "Blocked"], ["done", "Done"]]},
+    "done": {"type": "boolean"}, "active": {"type": "boolean"}, "is_software_asset": {"type": "boolean"},
+    "archive": {"type": "boolean"},
+}
+STAGE_META = {
+    "name": {"type": "char"}, "sequence": {"type": "integer"},
+    "done": {"type": "boolean"}, "fold": {"type": "boolean"},
+}
+MAINTENANCE_TEAM_META = {"name": {"type": "char"}}
+HR_EMPLOYEE_META = {"name": {"type": "char"}, "user_id": {"type": "many2one", "relation": "res.users"}}
 
 
 class FakeOdoo:
@@ -53,6 +97,8 @@ class FakeOdoo:
     calls: list = []
     data: dict = {}
 
+    _counters: dict = {}
+
     def __init__(self, instance, company=None, **kwargs):
         self.instance = instance
 
@@ -60,7 +106,14 @@ class FakeOdoo:
         pass
 
     async def fields_get(self, model, attributes=None):
-        return {"maintenance.equipment": ASSET_META, "maintenance.equipment.category": CATEGORY_META}[model]
+        return {
+            "maintenance.equipment": ASSET_META,
+            "maintenance.equipment.category": CATEGORY_META,
+            "maintenance.request": REQUEST_META,
+            "maintenance.request.stage": STAGE_META,
+            "maintenance.team": MAINTENANCE_TEAM_META,
+            "hr.employee": HR_EMPLOYEE_META,
+        }[model]
 
     def _matches(self, model, row, domain):
         for cond in domain:
@@ -69,6 +122,19 @@ class FakeOdoo:
                 return False
             if op == "=" and row.get(field) != value:
                 return False
+            if op in (">=", "<=", ">", "<"):
+                actual = row.get(field)
+                if actual is None or not (
+                    (op == ">=" and actual >= value)
+                    or (op == "<=" and actual <= value)
+                    or (op == ">" and actual > value)
+                    or (op == "<" and actual < value)
+                ):
+                    return False
+            if op == "ilike":
+                actual = row.get(field)
+                if not actual or value.lower() not in str(actual).lower():
+                    return False
             if op == "=ilike":
                 lang = self.context.get("lang", "en_US")
                 names = row.get("names", {})
@@ -98,14 +164,31 @@ class FakeOdoo:
 
     async def create(self, model, values, context=None):
         FakeOdoo.calls.append(("create", model, values, context))
-        record = dict(values, id=900)
-        record.setdefault("sam_asset_code", "AST-001")
+        counter = FakeOdoo._counters.setdefault(model, 899) + 1
+        FakeOdoo._counters[model] = counter
+        record = dict(values, id=counter)
+        if model == "maintenance.equipment" and "sam_asset_code" not in values:
+            record["sam_asset_code"] = "AST-001"
         FakeOdoo.data.setdefault(model, []).append(record)
-        return 900
+        return counter
 
     async def write(self, model, record_id, values, context=None):
         FakeOdoo.calls.append(("write", model, record_id, values, context))
-        return True
+        for row in FakeOdoo.data.get(model, []):
+            if row["id"] == record_id:
+                if model == "maintenance.request" and "stage_id" in values:
+                    stage_id = values["stage_id"]
+                    stage_id = stage_id[0] if isinstance(stage_id, list) else stage_id
+                    stage = next((s for s in FakeOdoo.data.get("maintenance.request.stage", [])
+                                  if s["id"] == stage_id), None)
+                    if stage:
+                        row["done"] = stage.get("done", False)
+                        if stage.get("done"):
+                            row["close_date"] = "2026-01-01"
+                for key, value in values.items():
+                    row[key] = value
+                return True
+        raise AssertionError(f"missing {model} {record_id}")
 
     async def update_field_translations(self, model, record_id, field, translations, source_lang=None):
         FakeOdoo.calls.append(("translate", model, record_id, field, translations))
@@ -115,6 +198,7 @@ class FakeOdoo:
 @pytest.fixture
 def odoo(monkeypatch):
     FakeOdoo.calls = []
+    FakeOdoo._counters = {}
     FakeOdoo.data = {
         "maintenance.equipment": [
             {"id": 1, "is_software_asset": True, "active": True, "name": "Vault"},
@@ -128,6 +212,15 @@ def odoo(monkeypatch):
         "res.partner": [{"id": 7, "name": "Vendor"}],
         "xopgi.sam.personal.data.category": [{"id": 3, "name": "Contact data"}],
         "res.lang": [{"id": 1, "code": "es_ES"}],
+        "maintenance.team": [{"id": 1, "name": "IT Support"}],
+        "hr.employee": [{"id": 50, "name": "Alice", "user_id": 5}],
+        "maintenance.request.stage": [
+            {"id": 100, "name": "To Do", "sequence": 1, "done": False, "fold": True},
+            {"id": 101, "name": "Done", "sequence": 2, "done": True, "fold": False},
+        ],
+        "maintenance.request": [],
+        "xopgi.sam.technology.type": [{"id": 1, "name": "Cloud"}],
+        "xopgi.sam.implementation.type": [{"id": 1, "name": "SaaS"}],
     }
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
     return FakeOdoo
@@ -315,15 +408,26 @@ READ_TOOLS = {"search_information_assets", "get_information_asset", "search_info
 EDIT_TOOLS = {"create_information_asset", "update_information_asset",
               "create_information_asset_category", "update_information_asset_category"}
 ARCHIVE_TOOLS = {"archive_information_asset", "unarchive_information_asset"}
+EMPLOYEE_TOOL = {"search_information_asset_employees"}
+MREAD_TOOLS = {"search_asset_maintenance_requests", "get_asset_maintenance_request",
+               "list_maintenance_stages", "list_maintenance_teams"}
+MEDIT_TOOLS = {"create_asset_maintenance_request", "update_asset_maintenance_request",
+               "set_asset_maintenance_request_stage", "set_asset_maintenance_request_kanban_state"}
+MARCHIVE_TOOLS = {"archive_asset_maintenance_request", "unarchive_asset_maintenance_request"}
 
 
 def test_asset_roles():
-    assert ROLE_TOOLS["asset_viewer"] - {"list_companies"} == READ_TOOLS
+    assert ROLE_TOOLS["asset_viewer"] - {"list_companies"} == READ_TOOLS | EMPLOYEE_TOOL | MREAD_TOOLS
     assert ROLE_TOOLS["asset_editor"] - {"list_companies"} == READ_TOOLS | EDIT_TOOLS
+    assert ROLE_TOOLS["asset_maintenance_editor"] - {"list_companies"} == MREAD_TOOLS | MEDIT_TOOLS
+    assert ROLE_TOOLS["asset_maintenance_archiver"] - {"list_companies"} == MARCHIVE_TOOLS
     assert ROLE_TOOLS["asset_archiver"] - {"list_companies"} == ARCHIVE_TOOLS
-    assert READ_TOOLS | EDIT_TOOLS | ARCHIVE_TOOLS <= ROLE_TOOLS["administrator"]
-    for role in set(ROLE_TOOLS) - {"asset_viewer", "asset_editor", "asset_archiver", "administrator"}:
-        assert not ROLE_TOOLS[role] & (READ_TOOLS | EDIT_TOOLS | ARCHIVE_TOOLS), role
+    all_asset = (READ_TOOLS | EDIT_TOOLS | ARCHIVE_TOOLS | EMPLOYEE_TOOL | MREAD_TOOLS |
+                 MEDIT_TOOLS | MARCHIVE_TOOLS)
+    assert all_asset <= ROLE_TOOLS["administrator"]
+    for role in set(ROLE_TOOLS) - {"asset_viewer", "asset_editor", "asset_archiver",
+                                   "asset_maintenance_editor", "asset_maintenance_archiver", "administrator"}:
+        assert not ROLE_TOOLS[role] & all_asset, role
 
 
 @pytest.mark.asyncio
@@ -335,4 +439,181 @@ async def test_viewer_cannot_write_assets(odoo):
 
 
 def test_asset_field_allowlist_matches_task():
-    assert len(ASSET_FIELDS) == 25 and "is_software_asset" not in ASSET_FIELDS
+    assert len(ASSET_FIELDS) == 42 and "is_software_asset" not in ASSET_FIELDS
+
+
+@pytest.mark.asyncio
+async def test_create_asset_accepts_new_maintenance_fields(odoo):
+    result = await call("create_information_asset", values={
+        "name": "Server", "category_id": 10, "effective_date": "2026-01-01",
+        "sam_expiry_date": "2027-04-30", "warranty_date": "2028-01-01", "scrap_date": None,
+        "cost": 1200.5, "serial_no": "SN-1", "model": "X2000", "partner_ref": "V-9",
+        "maintenance_team_id": 1, "technology_type_id": 1,
+        "sam_ai_risk_category": "high", "sam_ai_role": "provider",
+    })
+    vals = writes()[0][2]
+    assert result["asset_id"]
+    assert vals["effective_date"] == "2026-01-01"
+    assert vals["sam_expiry_date"] == "2027-04-30"
+    assert vals["cost"] == 1200.5
+    assert vals["maintenance_team_id"] == 1
+    assert vals["sam_ai_role"] == "provider"
+    assert writes()[0][3] == {"default_is_software_asset": True}
+
+
+@pytest.mark.asyncio
+async def test_new_field_rejects_bad_datetime_and_float(odoo):
+    with pytest.raises(AssetToolError, match="invalid_date"):
+        await call("create_information_asset", values={"name": "X", "effective_date": "2026-13-01"})
+    with pytest.raises(AssetToolError, match="invalid_value"):
+        await call("create_information_asset", values={"name": "X", "cost": -5})
+
+
+@pytest.mark.asyncio
+async def test_owner_user_is_readonly_and_explains_employee(odoo, monkeypatch):
+    monkeypatch.setitem(ASSET_META["owner_user_id"], "readonly", True)
+    with pytest.raises(AssetToolError, match="hr_maintenance") as exc:
+        await call("create_information_asset", values={"name": "X", "owner_user_id": 5})
+    assert exc.value.code == "field_unavailable"
+    # update path too
+    with pytest.raises(AssetToolError, match="hr_maintenance"):
+        await call("update_information_asset", asset_id=1, values={"owner_user_id": 5})
+
+
+@pytest.mark.asyncio
+async def test_create_asset_with_employee_owner(odoo):
+    result = await call("create_information_asset", values={
+        "name": "Server", "category_id": 10, "effective_date": "2026-01-01",
+        "equipment_assign_to": "employee", "employee_id": 50,
+    })
+    vals = writes()[0][2]
+    assert vals["equipment_assign_to"] == "employee"
+    assert vals["employee_id"] == 50
+
+
+@pytest.mark.asyncio
+async def test_employee_search_returns_id_name_and_user(odoo):
+    res = await call("search_information_asset_employees", role="asset_viewer", query="Ali")
+    assert res == [{"id": 50, "name": "Alice", "user_id": 5}]
+    assert await call("search_information_asset_employees", role="asset_viewer", query="") == [
+        {"id": 50, "name": "Alice", "user_id": 5}]
+    assert await call("search_information_asset_employees", role="asset_viewer", query="zzz") == []
+
+
+@pytest.mark.asyncio
+async def test_options_includes_maintenance_teams_and_new_selections(odoo):
+    res = await call("list_information_asset_options", role="asset_viewer")
+    assert res["maintenance_teams"] == [{"id": 1, "name": "IT Support"}]
+    assert "sam_ai_role" in res["asset_fields"]
+    assert "equipment_assign_to" in res["asset_fields"]
+    assert res["asset_fields"]["sam_ai_role"]["values"] == [
+        {"value": "provider", "label": "Provider"}, {"value": "consumer", "label": "Consumer"}]
+    assert res["asset_fields"]["equipment_assign_to"]["values"] == [
+        {"value": "user", "label": "User"}, {"value": "employee", "label": "Employee"},
+        {"value": "department", "label": "Department"}]
+
+
+@pytest.mark.asyncio
+async def test_create_request_sets_software_flag_and_requires_name(odoo):
+    with pytest.raises(AssetToolError, match="invalid_value"):
+        await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+                   values={"equipment_id": 1})
+    res = await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+                     values={"name": "Fix it", "equipment_id": 1, "maintenance_type": "preventive",
+                             "recurring_maintenance": True, "repeat_interval": "months",
+                             "repeat_unit": 3, "schedule_date": "2026-06-01 09:00:00"})
+    create = [c for c in writes() if c[0] == "create" and c[1] == "maintenance.request"][0]
+    assert create[2]["is_software_asset"] is True
+    assert create[3] == {"default_is_software_asset": True}
+    assert create[2]["schedule_date"] == "2026-06-01 09:00:00"
+    assert res["request_id"]
+
+
+@pytest.mark.asyncio
+async def test_request_equipment_out_of_scope(odoo):
+    with pytest.raises(AssetToolError, match="invalid_relation"):
+        await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+                   values={"name": "X", "equipment_id": 2})
+    assert writes("maintenance.request") == []
+
+
+@pytest.mark.asyncio
+async def test_search_requests_limited_to_software(odoo):
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "A", "equipment_id": 1})
+    res = await call("search_asset_maintenance_requests", role="asset_viewer")
+    assert len(res) == 1
+    calls = [c for c in FakeOdoo.calls if c[0] == "search_read" and c[1] == "maintenance.request"]
+    assert ["is_software_asset", "=", True] in calls[0][2]
+    assert calls[0][3]["default_is_software_asset"] is True
+
+
+@pytest.mark.asyncio
+async def test_get_request_reads_software_only(odoo):
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "A", "equipment_id": 1})
+    res = await call("get_asset_maintenance_request", role="asset_viewer", request_id=900)
+    assert res["name"] == "A"
+    assert res["equipment_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_set_stage_returns_result_and_next_recurring(odoo):
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "Current", "equipment_id": 1, "maintenance_type": "preventive",
+                       "recurring_maintenance": True, "repeat_interval": "months", "repeat_unit": 1,
+                       "schedule_date": "2026-06-01 09:00:00"})
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "Later", "equipment_id": 1, "maintenance_type": "preventive",
+                       "recurring_maintenance": True, "repeat_interval": "months", "repeat_unit": 1,
+                       "schedule_date": "2026-07-01 09:00:00"})
+    stage = await call("set_asset_maintenance_request_stage", role="asset_maintenance_editor",
+                       request_id=900, stage_id=101)
+    assert stage["stage_id"] == 101
+    assert stage["done"] is True
+    assert stage["next_request_id"] == 901
+    with pytest.raises(AssetToolError, match="invalid_relation"):
+        await call("set_asset_maintenance_request_stage", role="asset_maintenance_editor",
+                   request_id=900, stage_id=1)
+
+
+@pytest.mark.asyncio
+async def test_set_kanban_state_and_active(odoo):
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "A", "equipment_id": 1})
+    res = await call("set_asset_maintenance_request_kanban_state", role="asset_maintenance_editor",
+                     request_id=900, kanban_state="blocked")
+    assert res == {"request_id": 900, "kanban_state": "blocked"}
+    with pytest.raises(AssetToolError, match="invalid_selection"):
+        await call("set_asset_maintenance_request_kanban_state", role="asset_maintenance_editor",
+                   request_id=900, kanban_state="bogus")
+    assert await call("archive_asset_maintenance_request", role="asset_maintenance_archiver",
+                      request_id=900) == {"request_id": 900, "archive": False}
+    assert await call("unarchive_asset_maintenance_request", role="asset_maintenance_archiver",
+                      request_id=900) == {"request_id": 900, "archive": True}
+
+
+@pytest.mark.asyncio
+async def test_archive_and_unarchive_request(odoo):
+    await call("create_asset_maintenance_request", role="asset_maintenance_editor",
+               values={"name": "A", "equipment_id": 1})
+    res = await call("archive_asset_maintenance_request", role="asset_maintenance_archiver",
+                     request_id=900)
+    assert res == {"request_id": 900, "archive": False}
+    awrites = [w for w in writes() if w[0] == "write" and w[1] == "maintenance.request"]
+    assert awrites[-1][3] == {"archive": False}
+    back = await call("unarchive_asset_maintenance_request", role="asset_maintenance_archiver",
+                      request_id=900)
+    assert back == {"request_id": 900, "archive": True}
+
+
+@pytest.mark.asyncio
+async def test_maintenance_roles_guard_tools(odoo):
+    with pytest.raises(PermissionError):
+        await call("create_asset_maintenance_request", role="asset_viewer",
+                   values={"name": "A", "equipment_id": 1})
+    with pytest.raises(PermissionError):
+        await call("archive_asset_maintenance_request", role="asset_maintenance_editor",
+                   request_id=1)
+    with pytest.raises(AssetToolError, match="invalid_request"):
+        await call("get_asset_maintenance_request", role="asset_viewer", request_id=1)

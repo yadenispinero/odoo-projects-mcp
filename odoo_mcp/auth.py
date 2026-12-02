@@ -76,12 +76,24 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
     "asset_viewer": frozenset({
         "search_information_assets", "get_information_asset", "search_information_asset_categories",
         "list_information_asset_options", "search_information_asset_users",
+        "search_information_asset_employees",
+        "search_asset_maintenance_requests", "get_asset_maintenance_request",
+        "list_maintenance_stages", "list_maintenance_teams",
     }),
     "asset_editor": frozenset({
         "search_information_assets", "get_information_asset", "search_information_asset_categories",
         "list_information_asset_options", "search_information_asset_users",
         "create_information_asset", "update_information_asset",
         "create_information_asset_category", "update_information_asset_category",
+    }),
+    "asset_maintenance_editor": frozenset({
+        "search_asset_maintenance_requests", "get_asset_maintenance_request",
+        "list_maintenance_stages", "list_maintenance_teams",
+        "create_asset_maintenance_request", "update_asset_maintenance_request",
+        "set_asset_maintenance_request_stage", "set_asset_maintenance_request_kanban_state",
+    }),
+    "asset_maintenance_archiver": frozenset({
+        "archive_asset_maintenance_request", "unarchive_asset_maintenance_request",
     }),
     "asset_archiver": frozenset({"archive_information_asset", "unarchive_information_asset"}),
     "purchase_viewer": frozenset({"search_purchase_orders", "get_purchase_order", "search_purchase_representatives"}),

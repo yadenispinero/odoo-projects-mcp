@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
-from datetime import date
+from datetime import date, datetime
 from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context, FastMCP
@@ -28,12 +28,20 @@ CATEGORY_MODEL = "maintenance.equipment.category"
 PERSONAL_DATA_MODEL = "xopgi.sam.personal.data.category"
 TECHNOLOGY_TYPE_MODEL = "xopgi.sam.technology.type"
 CLIENT_PLATFORM_MODEL = "xopgi.sam.implementation.type"
+MAINTENANCE_TEAM_MODEL = "maintenance.team"
+HR_EMPLOYEE_MODEL = "hr.employee"
+HR_DEPARTMENT_MODEL = "hr.department"
+REQUEST_MODEL = "maintenance.request"
+STAGE_MODEL = "maintenance.request.stage"
 BASE_LANG = "en_US"
 MAX_LIMIT = 100
 
 # Without this context (or an explicit is_software_asset condition) the module
 # hides software assets from every search, including Odoo's own recomputations.
+# The maintenance request module mirrors the equipment flag onto each request and
+# hides requests without it, so the requests use the same context.
 ASSET_CONTEXT: dict[str, Any] = {"default_is_software_asset": True}
+REQUEST_CONTEXT = ASSET_CONTEXT
 
 ASSET_FIELDS: tuple[str, ...] = (
     # basic data
@@ -51,6 +59,21 @@ ASSET_FIELDS: tuple[str, ...] = (
     # data protection
     "sam_personal_data_category_ids", "sam_legal_basis", "sam_data_location",
     "sam_retention_period", "sam_expiry_action",
+    # maintenance fields (Part A)
+    "sam_expiry_date", "warranty_date", "effective_date", "assign_date", "scrap_date",
+    "cost", "partner_ref", "model", "serial_no",
+    "maintenance_team_id", "technology_type_id", "implementation_type_id",
+    "sam_ai_risk_category", "sam_ai_role",
+    # owner set through the assigned employee (hr_maintenance; present only when the
+    # module is installed, so effective_asset_fields drops them when they are absent)
+    "equipment_assign_to", "employee_id", "department_id",
+)
+# owner_user_id is computed from the assigned employee by hr_maintenance and cannot
+# be written directly; this message points the caller to the employee mechanism.
+OWNER_USER_READONLY_MESSAGE = (
+    "owner_user_id is read-only in this database: hr_maintenance computes it from the "
+    "assigned employee (equipment_assign_to='employee' and employee_id). Set the owner "
+    "with those fields; use search_information_asset_employees to find the employee."
 )
 CATEGORY_FIELDS: tuple[str, ...] = (
     "name", "sam_asset_type", "note", "sam_default_classification", "sam_review_interval_months",
@@ -63,10 +86,30 @@ CATEGORY_SEARCH_FIELDS = ["id", "name", "sam_asset_type", "sam_review_interval_m
 # never written.
 RELATION_SCOPES: dict[str, list] = {
     CATEGORY_MODEL: [["sam_is_software_category", "=", True]],
+    ASSET_MODEL: [["is_software_asset", "=", True]],
     "res.users": [["share", "=", False]],
     "res.partner": [],
     PERSONAL_DATA_MODEL: [],
+    MAINTENANCE_TEAM_MODEL: [],
+    HR_EMPLOYEE_MODEL: [],
+    HR_DEPARTMENT_MODEL: [],
+    "xopgi.sam.technology.type": [],
+    "xopgi.sam.implementation.type": [],
 }
+
+# Fields of a maintenance request a caller may write.  `duration` is computed from
+# schedule_date and schedule_end in Odoo 19 and is never sent.
+REQUEST_WRITE_FIELDS: tuple[str, ...] = (
+    "name", "equipment_id", "description", "request_date", "maintenance_type", "priority",
+    "schedule_date", "schedule_end", "user_id", "maintenance_team_id",
+    "recurring_maintenance", "repeat_interval", "repeat_unit", "repeat_type", "repeat_until",
+    "employee_id",
+)
+REQUEST_READ_FIELDS = REQUEST_WRITE_FIELDS + (
+    "id", "done", "close_date", "duration", "stage_id", "kanban_state", "active",
+)
+REQUEST_SEARCH_FIELDS = ["id", "name", "equipment_id", "stage_id", "maintenance_type", "done",
+                         "kanban_state", "schedule_date", "request_date", "active"]
 FIELD_ATTRIBUTES = ["type", "relation", "selection", "readonly", "string", "translate"]
 
 COMPANY_DESCRIPTION = (
@@ -143,9 +186,15 @@ def convert_values(values: Any, allowed: tuple[str, ...], metadata: dict[str, An
     relations: dict[str, set[int]] = {}
     for field, value in values.items():
         info = metadata.get(field)
-        if not info or info.get("readonly"):
+        if not info:
+            raise AssetToolError("field_unavailable", f"Field {field} does not exist in this Odoo database")
+        if info.get("readonly"):
+            # owner_user_id is computed from the assigned employee by hr_maintenance;
+            # the caller must set the owner through the employee instead.
+            if field == "owner_user_id":
+                raise AssetToolError("field_unavailable", OWNER_USER_READONLY_MESSAGE)
             raise AssetToolError("field_unavailable",
-                                 f"Field {field} does not exist or is read-only in this Odoo database")
+                                 f"Field {field} is read-only in this Odoo database")
         kind = info.get("type")
         if kind in {"char", "text", "html"}:
             if value is None:
@@ -178,6 +227,31 @@ def convert_values(values: Any, allowed: tuple[str, ...], metadata: dict[str, An
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise AssetToolError("invalid_value", f"{field} must be a non-negative integer")
             converted[field] = value
+        elif kind == "float":
+            if value is None:
+                converted[field] = False
+            elif isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
+                raise AssetToolError("invalid_value", f"{field} must be a non-negative number")
+            converted[field] = value
+        elif kind == "boolean":
+            if value is None:
+                converted[field] = False
+            elif isinstance(value, bool):
+                converted[field] = value
+            else:
+                raise AssetToolError("invalid_value", f"{field} must be true or false")
+        elif kind == "datetime":
+            if value is None:
+                converted[field] = False
+            else:
+                try:
+                    if not isinstance(value, str) or len(value) != 19 or value[10] != " ":
+                        raise ValueError
+                    datetime.fromisoformat(value)
+                except ValueError:
+                    raise AssetToolError("invalid_date",
+                                         f"{field} must use YYYY-MM-DD HH:MM:SS format (UTC)") from None
+                converted[field] = value
         elif kind in {"many2one", "many2many"}:
             relation = info.get("relation")
             if relation not in RELATION_SCOPES:
@@ -198,6 +272,32 @@ def convert_values(values: Any, allowed: tuple[str, ...], metadata: dict[str, An
         else:
             raise AssetToolError("field_unavailable", f"Field {field} has unsupported type {kind!r}")
     return converted, relations
+
+
+def effective_asset_fields(metadata: dict[str, Any]) -> list[str]:
+    """Asset fields that actually exist in this database.
+
+    Declared fields are dropped when ``fields_get`` does not report them, so the
+    hr_maintenance owner fields (equipment_assign_to, employee_id, department_id)
+    are used only when that module is installed, and any field missing from a
+    database simply is not accepted or returned.
+    """
+    present = set(metadata)
+    return [field for field in ASSET_FIELDS if field in present]
+
+
+def _maintenance_date_domain(date_from: str | None, date_to: str | None) -> list:
+    """Filter a request by schedule_date, or request_date when it has none.
+
+    The request's effective date is schedule_date when present and request_date
+    otherwise, so a record is in range when that field is between the bounds.
+    """
+    domain: list = []
+    if date_from:
+        domain += ["|", ["schedule_date", ">=", date_from], ["request_date", ">=", date_from]]
+    if date_to:
+        domain += ["|", ["schedule_date", "<=", date_to], ["request_date", "<=", date_to]]
+    return domain
 
 
 async def check_relations(api: OdooJson2, relations: dict[str, set[int]]) -> None:
@@ -286,7 +386,9 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         api = target(instance, company)
         try:
             await require_asset(api, asset_id)
-            return await api.read(ASSET_MODEL, asset_id, ["id", "active", *ASSET_FIELDS],
+            metadata = await asset_metadata(api)
+            return await api.read(ASSET_MODEL, asset_id,
+                                  ["id", "active", *effective_asset_fields(metadata)],
                                   context=dict(ASSET_CONTEXT, active_test=False))
         finally:
             await api.close()
@@ -373,7 +475,8 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
                 }
             for key, model in (("personal_data_categories", PERSONAL_DATA_MODEL),
                                ("technology_types", TECHNOLOGY_TYPE_MODEL),
-                               ("client_platforms", CLIENT_PLATFORM_MODEL)):
+                               ("client_platforms", CLIENT_PLATFORM_MODEL),
+                               ("maintenance_teams", MAINTENANCE_TEAM_MODEL)):
                 result[key] = await api.search_read(model, [], ["id", "name"], 1000, "name asc, id asc")
             return result
         finally:
@@ -396,6 +499,25 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
             await api.close()
 
     @mcp.tool()
+    async def search_information_asset_employees(instance: str, ctx: Context, query: str = "",
+                                                 limit: int = 20, company: CompanyArg = None,
+                                                 ) -> list[dict[str, Any]]:
+        """Search hr.employee records, for setting an asset owner through hr_maintenance.
+
+        Returns only id, name and user_id. user_id is the employee's Odoo user, which
+        hr_maintenance turns into owner_user_id when the employee is assigned to the asset."""
+        require_tool_access("search_information_asset_employees", instance)
+        domain: list = []
+        if query:
+            domain.append(["name", "ilike", query])
+        api = target(instance, company)
+        try:
+            return await api.search_read(HR_EMPLOYEE_MODEL, domain, ["id", "name", "user_id"],
+                                         _limit(limit), "name asc, id asc")
+        finally:
+            await api.close()
+
+    @mcp.tool()
     async def create_information_asset(instance: str, values: dict[str, Any], ctx: Context,
                                        company: CompanyArg = None) -> dict[str, Any]:
         """Create an information asset (is_software_asset is always set).
@@ -405,9 +527,18 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         partner_id, sam_processor_id, sam_last_review_date, sam_next_review_date, sam_classification,
         sam_access_method, sam_credentials_location, sam_mfa, sam_risk_level, sam_lifecycle_state,
         sam_personal_data_category_ids, sam_legal_basis, sam_data_location, sam_retention_period,
-        sam_expiry_action. Unknown fields are an error. Selections take the technical value (see
-        list_information_asset_options); relations take IDs; many2many a list of IDs; dates
-        YYYY-MM-DD. category_id must be an information asset category; user fields internal users.
+        sam_expiry_action, sam_expiry_date, warranty_date, effective_date, assign_date, scrap_date,
+        cost, partner_ref, model, serial_no, maintenance_team_id, technology_type_id,
+        implementation_type_id, sam_ai_risk_category, sam_ai_role. In databases with hr_maintenance
+        also equipment_assign_to, employee_id and department_id. Unknown fields are an error.
+        Selections take the technical value (see list_information_asset_options); relations take
+        IDs; many2many a list of IDs; dates YYYY-MM-DD. category_id must be an information asset
+        category; user fields internal users.
+
+        effective_date is required by Odoo. sam_expiry_date is tracked (it appears in the chatter)
+        when the module gives it tracking. owner_user_id is read-only where hr_maintenance is
+        installed: set the owner with equipment_assign_to="employee" and employee_id instead (find
+        an employee with search_information_asset_employees).
 
         Without sam_asset_code, Odoo gives one from the category sequence. Omitted classification,
         deployment model, sourcing, retention and expiry action default from the category; omitted
@@ -448,7 +579,16 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         assigned sam_asset_code. Changing category_id re-applies the new category's defaults to
         classification, deployment model, sourcing, retention and expiry action unless they are
         sent too; changing sam_last_review_date recomputes sam_next_review_date unless it is sent.
-        Works on archived assets."""
+        Works on archived assets.
+
+        The same maintenance fields as create are accepted (sam_expiry_date, warranty_date,
+        effective_date, assign_date, scrap_date, cost, partner_ref, model, serial_no,
+        maintenance_team_id, technology_type_id, implementation_type_id, sam_ai_risk_category,
+        sam_ai_role). effective_date is required by Odoo and sam_expiry_date is tracked (it appears
+        in the chatter) when the module gives it tracking. owner_user_id is read-only where
+        hr_maintenance is installed: set the owner with equipment_assign_to="employee" and
+        employee_id instead (find an employee with search_information_asset_employees).
+        """
         require_tool_access("update_information_asset", instance)
         asset_id = _positive_id(asset_id, "asset_id")
         if isinstance(values, dict) and "name" in values and (
@@ -489,6 +629,251 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
                                           company: CompanyArg = None) -> dict[str, Any]:
         """Reactivate an archived information asset."""
         return await set_asset_active("unarchive_information_asset", instance, asset_id, company, True)
+
+    async def request_metadata(api: OdooJson2) -> dict[str, Any]:
+        return await api.fields_get(REQUEST_MODEL, FIELD_ATTRIBUTES)
+
+    async def require_request(api: OdooJson2, request_id: int) -> dict[str, Any]:
+        try:
+            record = await api.read(REQUEST_MODEL, request_id, ["id", "is_software_asset", "active"],
+                                    context=dict(REQUEST_CONTEXT, active_test=False))
+        except Exception:
+            raise AssetToolError("invalid_request", f"Request {request_id} does not exist")
+        if not record.get("id") or not record.get("is_software_asset"):
+            if not record.get("id"):
+                raise AssetToolError("invalid_request", f"Request {request_id} does not exist")
+            raise AssetToolError("out_of_scope",
+                                 f"Request {request_id} is not a software asset maintenance request")
+        return record
+
+    @mcp.tool()
+    async def list_maintenance_stages(instance: str, ctx: Context,
+                                      company: CompanyArg = None) -> list[dict[str, Any]]:
+        """List maintenance request stages (id, name, sequence, done, fold), ordered by sequence then name."""
+        require_tool_access("list_maintenance_stages", instance)
+        api = target(instance, company)
+        try:
+            return await api.search_read(STAGE_MODEL, [], ["id", "name", "sequence", "done", "fold"],
+                                         1000, "sequence asc, name asc, id asc")
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def list_maintenance_teams(instance: str, ctx: Context,
+                                     company: CompanyArg = None) -> list[dict[str, Any]]:
+        """List maintenance teams (id, name)."""
+        require_tool_access("list_maintenance_teams", instance)
+        api = target(instance, company)
+        try:
+            return await api.search_read(MAINTENANCE_TEAM_MODEL, [], ["id", "name"], 1000, "name asc, id asc")
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def search_asset_maintenance_requests(
+        instance: str, ctx: Context, asset_id: int | None = None, stage_id: int | None = None,
+        maintenance_type: str | None = None, done: bool | None = None, date_from: str | None = None,
+        date_to: str | None = None, include_archived: bool = False, limit: int = 20, offset: int = 0,
+        company: CompanyArg = None,
+    ) -> list[dict[str, Any]]:
+        """Search software asset maintenance requests (is_software_asset only, assets in scope).
+
+        `asset_id` filters by the asset, `stage_id` by the stage, `maintenance_type` by its
+        technical value (see list_information_asset_options), `done` by the closed flag.
+        `date_from`/`date_to` filter by schedule_date, or request_date when there is none, and
+        are inclusive (YYYY-MM-DD). Returns id, name, equipment_id, stage_id, maintenance_type,
+        done, kanban_state, schedule_date, request_date and active, ordered by schedule_date."""
+        require_tool_access("search_asset_maintenance_requests", instance)
+        domain: list = [["is_software_asset", "=", True]]
+        if asset_id is not None:
+            domain.append(["equipment_id", "=", _positive_id(asset_id, "asset_id")])
+        if stage_id is not None:
+            domain.append(["stage_id", "=", _positive_id(stage_id, "stage_id")])
+        if done is not None:
+            domain.append(["done", "=", done])
+        domain += _maintenance_date_domain(date_from, date_to)
+        if maintenance_type is not None:
+            api0 = target(instance, company)
+            try:
+                metadata = await request_metadata(api0)
+                if maintenance_type not in selection_values(metadata, "maintenance_type"):
+                    options = ", ".join(sorted(selection_values(metadata, "maintenance_type")))
+                    raise AssetToolError("invalid_selection",
+                                         f"maintenance_type must be one of: {options}")
+            finally:
+                await api0.close()
+            domain.append(["maintenance_type", "=", maintenance_type])
+        limit, offset = _limit(limit), _offset(offset)
+        api = target(instance, company)
+        try:
+            return await api.search_read(
+                REQUEST_MODEL, domain, REQUEST_SEARCH_FIELDS, limit,
+                "schedule_date desc, id desc", context=dict(
+                    REQUEST_CONTEXT, active_test=not include_archived), offset=offset,
+            )
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def get_asset_maintenance_request(instance: str, request_id: int, ctx: Context,
+                                            company: CompanyArg = None) -> dict[str, Any]:
+        """Read one software asset maintenance request: the allowed fields plus id, done, close_date
+        and duration. Relations come back as [id, name]."""
+        require_tool_access("get_asset_maintenance_request", instance)
+        request_id = _positive_id(request_id, "request_id")
+        api = target(instance, company)
+        try:
+            await require_request(api, request_id)
+            return await api.read(REQUEST_MODEL, request_id, list(REQUEST_READ_FIELDS),
+                                  context=dict(REQUEST_CONTEXT, active_test=False))
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def create_asset_maintenance_request(instance: str, values: dict[str, Any], ctx: Context,
+                                               company: CompanyArg = None) -> dict[str, Any]:
+        """Create a software asset maintenance request (is_software_asset is always set).
+
+        `values` takes only: name (required), equipment_id (required, an asset in scope),
+        description, request_date, maintenance_type (corrective/preventive), priority, schedule_date,
+        schedule_end, user_id (the technician), maintenance_team_id, recurring_maintenance,
+        repeat_interval, repeat_unit, repeat_type, repeat_until, employee_id (only with hr_maintenance).
+        Unknown fields are an error. Selections take the technical value; relations take IDs that
+        must exist inside their scope. Dates and times use UTC YYYY-MM-DD HH:MM:SS. In Odoo 19
+        duration is computed from schedule_date and schedule_end, so it is not accepted.
+
+        The context default_is_software_asset is required: without it the module hides the request
+        from every search. Returns request_id."""
+        require_tool_access("create_asset_maintenance_request", instance)
+        if not isinstance(values, dict) or not isinstance(values.get("name"), str) or not values["name"].strip():
+            raise AssetToolError("invalid_value", "values.name is required")
+        api = target(instance, company)
+        try:
+            metadata = await request_metadata(api)
+            converted, relations = convert_values(values, REQUEST_WRITE_FIELDS, metadata)
+            converted["name"] = converted["name"].strip()
+            await check_relations(api, relations)
+            converted["is_software_asset"] = True
+            request_id = await api.create(REQUEST_MODEL, converted, context=dict(REQUEST_CONTEXT))
+            return {"request_id": request_id}
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def update_asset_maintenance_request(instance: str, request_id: int, values: dict[str, Any],
+                                               ctx: Context, company: CompanyArg = None) -> dict[str, Any]:
+        """Update a software asset maintenance request with the same field rules as create.
+
+        null clears a field. equipment_id, when changed, must point to an asset in scope. Dates and
+        times use UTC YYYY-MM-DD HH:MM:SS; duration is computed and not editable. Changing stage_id
+        is done with set_asset_maintenance_request_stage, which also reports close_date and any
+        recurring next request."""
+        require_tool_access("update_asset_maintenance_request", instance)
+        request_id = _positive_id(request_id, "request_id")
+        if isinstance(values, dict) and "name" in values and (
+                not isinstance(values["name"], str) or not values["name"].strip()):
+            raise AssetToolError("invalid_value", "name must not be empty")
+        api = target(instance, company)
+        try:
+            metadata = await request_metadata(api)
+            converted, relations = convert_values(values, REQUEST_WRITE_FIELDS, metadata)
+            await require_request(api, request_id)
+            await check_relations(api, relations)
+            return {"updated": await api.write(REQUEST_MODEL, request_id, converted,
+                                               context=dict(REQUEST_CONTEXT, active_test=False))}
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def set_asset_maintenance_request_stage(instance: str, request_id: int, stage_id: int,
+                                                  ctx: Context, company: CompanyArg = None) -> dict[str, Any]:
+        """Move a software asset maintenance request to a stage (this sets its state).
+
+        stage_id must be a real stage. Returns the resulting request's done, close_date,
+        recurring_maintenance and schedule_date plus stage_id.
+
+        Behaviour depends on the stage: Odoo sets close_date when a done stage is reached, and a
+        recurring request that is closed creates its next occurrence; moving back to a non-done
+        stage reopens the request. next_request_id is returned when the recurrence created one
+        (the newest later-dated recurring request on the same asset)."""
+        require_tool_access("set_asset_maintenance_request_stage", instance)
+        request_id = _positive_id(request_id, "request_id")
+        stage_id = _positive_id(stage_id, "stage_id")
+        api = target(instance, company)
+        try:
+            await require_request(api, request_id)
+            stages = await api.search_read(STAGE_MODEL, [["id", "=", stage_id]], ["id"], 1)
+            if not stages:
+                raise AssetToolError("invalid_relation", f"Stage {stage_id} does not exist")
+            await api.write(REQUEST_MODEL, request_id, {"stage_id": stage_id},
+                            context=dict(REQUEST_CONTEXT, active_test=False))
+            result = await api.read(REQUEST_MODEL, request_id, list(REQUEST_READ_FIELDS),
+                                    context=dict(REQUEST_CONTEXT, active_test=False))
+            response: dict[str, Any] = {
+                "request_id": request_id, "stage_id": stage_id,
+                "done": result.get("done"), "close_date": result.get("close_date"),
+                "recurring_maintenance": result.get("recurring_maintenance"),
+                "schedule_date": result.get("schedule_date"),
+            }
+            if result.get("recurring_maintenance") and result.get("schedule_date"):
+                equipment_id = result["equipment_id"][0] if isinstance(result["equipment_id"], list) else result["equipment_id"]
+                nexts = await api.search_read(
+                    REQUEST_MODEL, [["equipment_id", "=", equipment_id],
+                                    ["recurring_maintenance", "=", True],
+                                    ["schedule_date", ">", result["schedule_date"]]],
+                    ["id", "schedule_date"], 1, "schedule_date asc, id asc",
+                    context=dict(REQUEST_CONTEXT, active_test=False))
+                if nexts:
+                    response["next_request_id"] = nexts[0]["id"]
+            return response
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def set_asset_maintenance_request_kanban_state(instance: str, request_id: int, kanban_state: str,
+                                                         ctx: Context, company: CompanyArg = None) -> dict[str, Any]:
+        """Set the kanban state (normal, blocked or done) of a software asset maintenance request."""
+        require_tool_access("set_asset_maintenance_request_kanban_state", instance)
+        request_id = _positive_id(request_id, "request_id")
+        api = target(instance, company)
+        try:
+            await require_request(api, request_id)
+            metadata = await request_metadata(api)
+            if kanban_state not in selection_values(metadata, "kanban_state"):
+                options = ", ".join(sorted(selection_values(metadata, "kanban_state")))
+                raise AssetToolError("invalid_selection",
+                                     f"kanban_state must be one of: {options}")
+            await api.write(REQUEST_MODEL, request_id, {"kanban_state": kanban_state},
+                            context=dict(REQUEST_CONTEXT, active_test=False))
+            return {"request_id": request_id, "kanban_state": kanban_state}
+        finally:
+            await api.close()
+
+    async def set_request_active(tool: str, instance: str, request_id: int, company: str | None,
+                                 active: bool) -> dict[str, Any]:
+        require_tool_access(tool, instance)
+        request_id = _positive_id(request_id, "request_id")
+        api = target(instance, company)
+        try:
+            await require_request(api, request_id)
+            # maintenance.request uses the `archive` field, not `active`.
+            await api.write(REQUEST_MODEL, request_id, {"archive": active},
+                            context=dict(REQUEST_CONTEXT, active_test=False))
+            return {"request_id": request_id, "archive": active}
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def archive_asset_maintenance_request(instance: str, request_id: int, ctx: Context,
+                                                company: CompanyArg = None) -> dict[str, Any]:
+        """Archive a software asset maintenance request (requests are never deleted)."""
+        return await set_request_active("archive_asset_maintenance_request", instance, request_id, company, False)
+
+    @mcp.tool()
+    async def unarchive_asset_maintenance_request(instance: str, request_id: int, ctx: Context,
+                                                  company: CompanyArg = None) -> dict[str, Any]:
+        """Reactivate an archived software asset maintenance request."""
+        return await set_request_active("unarchive_asset_maintenance_request", instance, request_id, company, True)
 
     async def category_values(api: OdooJson2, values: Any, lang: str | None,
                               ) -> tuple[dict[str, Any], dict[str, Any]]:

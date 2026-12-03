@@ -97,6 +97,10 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
         "archive_asset_maintenance_request", "unarchive_asset_maintenance_request",
     }),
     "asset_archiver": frozenset({"archive_information_asset", "unarchive_information_asset"}),
+    "activity_editor": frozenset({
+        "list_activity_types", "search_activities", "create_activity",
+        "update_activity", "mark_activity_done",
+    }),
     "purchase_viewer": frozenset({"search_purchase_orders", "get_purchase_order", "search_purchase_representatives"}),
     "purchase_manager": frozenset({
         "search_purchase_orders", "get_purchase_order", "search_purchase_representatives", "create_purchase_order",

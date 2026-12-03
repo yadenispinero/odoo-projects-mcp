@@ -192,6 +192,9 @@ class OdooJson2:
         if method == "write":
             kwargs = {"context": payload["context"]} if "context" in payload else {}
             return [payload["ids"], payload["vals"]], kwargs
+        if method == "action_feedback":
+            kwargs = {"feedback": payload.get("feedback")} if "feedback" in payload else {}
+            return [payload["ids"]], kwargs
         if method in {"button_confirm", "action_create_invoice"}:
             kwargs = {"context": payload["context"]} if "context" in payload else {}
             return [payload["ids"]], kwargs

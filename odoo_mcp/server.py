@@ -15,6 +15,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field
 
 from .admin import AdminPortMiddleware, create_admin_routes
+from .activity import register_activity_tools
 from .assets import register_asset_tools
 from .auth import BearerAuthMiddleware, UserDirectory, require_tool_access
 from .config import InstanceDirectory, OdooInstance, load_instances
@@ -2634,6 +2635,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             await api.close()
 
     register_asset_tools(mcp, target)
+    register_activity_tools(mcp, target)
 
     return mcp
 

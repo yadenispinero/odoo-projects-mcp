@@ -1,3 +1,5 @@
+# These tests cover the transport (payload shapes, language context). Company scoping is
+# switched off here and tested on its own in test_company_scope.py.
 import json
 
 import httpx
@@ -24,7 +26,7 @@ async def test_json2_search_read_uses_bearer_and_database_header():
         return httpx.Response(200, json=[{"id": 7, "name": "Website"}])
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret", "db1"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret", "db1"), client, enforce_company=False)
     result = await api.search_read("project.project", [], ["id", "name"], 10)
     assert result == [{"id": 7, "name": "Website"}]
     assert seen["url"].endswith("/json/2/project.project/search_read")
@@ -47,7 +49,7 @@ async def test_json2_archived_record_context_is_in_payload():
         return httpx.Response(200, json=[{"id": 7, "name": "Archived"}])
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     context = {"active_test": False}
     await api.search_read("project.task", [], ["id"], 10, context=context)
     await api.read("project.project", 7, ["id", "name"], context=context)
@@ -77,7 +79,7 @@ async def test_error_does_not_expose_response_body():
     client = httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request: httpx.Response(401, text="token secret should not appear")
     ))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     with pytest.raises(OdooApiError) as error:
         await api.call("project.task", "read", {})
     assert "token secret" not in str(error.value)
@@ -94,7 +96,7 @@ async def test_create_uses_json2_vals_list_shape():
         return httpx.Response(200, json=[42])
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     assert await api.create("project.task", {"name": "Test"}) == 42
     assert b'"vals_list":[{"name":"Test"}]' in seen["payload"]
     await client.aclose()
@@ -118,7 +120,7 @@ async def test_create_accepts_xmlrpc_scalar_id():
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = OdooJson2(OdooInstance(
         "test", "https://odoo.example.test", "secret", "db1", "xmlrpc", "user@example.test"
-    ), client)
+    ), client, enforce_company=False)
     assert await api.create("project.task", {"name": "Test"}) == 42
     await client.aclose()
 
@@ -129,7 +131,7 @@ async def test_create_rejects_unexpected_ids_response(response_value):
     client = httpx.AsyncClient(transport=httpx.MockTransport(
         lambda request: httpx.Response(200, json=response_value)
     ))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     with pytest.raises(OdooApiError, match="Unexpected response"):
         await api.create("project.task", {"name": "Test"})
     await client.aclose()
@@ -170,7 +172,7 @@ async def test_json2_unlink_uses_ids_and_returns_true():
         seen["payload"] = payload
         return httpx.Response(200, json=True)
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     assert await api.unlink("ir.attachment", 9) is True
     assert seen["payload"] == {"ids": [9], "context": {"lang": "es_419"}}
     await client.aclose()
@@ -191,7 +193,7 @@ async def test_xmlrpc_unlink_uses_ids_argument():
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = OdooJson2(OdooInstance(
         "test", "https://odoo.example.test", "secret", "db1", "xmlrpc", "user@example.test"
-    ), client)
+    ), client, enforce_company=False)
     assert await api.unlink("ir.attachment", 9) is True
     await client.aclose()
 
@@ -208,7 +210,7 @@ async def test_json2_write_preserves_language_context():
         return httpx.Response(200, json=True)
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client)
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
     assert await api.write("blog.post", 9, {"name": "Título"}, context={"lang": "es_ES"}) is True
     assert seen["payload"] == {
         "ids": [9], "vals": {"name": "Título"}, "context": {"lang": "es_ES"},
@@ -247,7 +249,7 @@ async def test_write_uses_default_user_language_and_explicit_context_overrides(
     api = OdooJson2(OdooInstance(
         "test", "https://odoo.example.test", "secret", "db1",
         api_type, "user@example.test" if api_type == "xmlrpc" else None,
-    ), client)
+    ), client, enforce_company=False)
     assert await api.write("blog.post", 29, {"name": "Título"}, context=explicit_context) is True
     assert model_payloads == [
         {"ids": [29], "vals": {"name": "Título"}, "context": {"lang": expected_lang}}
@@ -266,7 +268,7 @@ async def test_xmlrpc_login_failure_stops_before_model_call():
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = OdooJson2(OdooInstance("legacy", "https://odoo.example.test", "secret", "db1",
-                                  "xmlrpc", "user@example.test"), client)
+                                  "xmlrpc", "user@example.test"), client, enforce_company=False)
     with pytest.raises(OdooApiError, match="authentication failed"):
         await api.search_read("project.project", [], ["id"], 1)
     assert requests == ["/xmlrpc/2/common"]
@@ -285,7 +287,7 @@ async def test_xmlrpc_fault_does_not_expose_api_key():
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = OdooJson2(OdooInstance("legacy", "https://odoo.example.test", secret, "db1",
-                                  "xmlrpc", "user@example.test"), client)
+                                  "xmlrpc", "user@example.test"), client, enforce_company=False)
     with pytest.raises(OdooApiError) as exc:
         await api.version()
     assert secret not in str(exc.value)
@@ -302,7 +304,7 @@ async def test_xmlrpc_version_uses_common_xmlrpc_method():
         return xmlrpc_response({"server_version": "18.0+e", "server_version_info": [18, 0, 0]})
 
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    api = OdooJson2(OdooInstance("legacy", "https://odoo.example.test", api_type="xmlrpc"), client)
+    api = OdooJson2(OdooInstance("legacy", "https://odoo.example.test", api_type="xmlrpc"), client, enforce_company=False)
     assert (await api.version())["server_version"].startswith("18")
     await client.aclose()
 
@@ -324,7 +326,7 @@ async def test_xmlrpc_archived_record_context_is_execute_kw_argument():
     client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
     api = OdooJson2(OdooInstance(
         "legacy", "https://odoo.example.test", "secret", "db1", "xmlrpc", "user@example.test"
-    ), client)
+    ), client, enforce_company=False)
     context = {"active_test": False}
     await api.search_read("project.task", [], ["id"], 10, context=context)
     await api.read("project.project", 7, ["id", "name"], context=context)

@@ -41,7 +41,7 @@ async def test_create_blog_post_has_field_allowlist_and_is_unpublished(monkeypat
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def read(self, model, record_id, fields):
@@ -89,7 +89,7 @@ async def test_update_blog_post_only_writes_allowed_content_fields(monkeypatch):
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc"):
@@ -125,7 +125,7 @@ async def test_update_blog_post_only_writes_allowed_content_fields(monkeypatch):
 @pytest.mark.asyncio
 async def test_blog_editor_cannot_publish_and_publisher_cannot_edit(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             raise AssertionError("Authorization must reject before creating an Odoo API client")
 
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
@@ -156,7 +156,7 @@ async def test_blog_publisher_uses_explicit_publication_write(monkeypatch, tool_
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc"):
@@ -190,7 +190,7 @@ async def test_search_blog_posts_scopes_site_and_returns_absolute_url(monkeypatc
     class FakeOdoo:
         instance = OdooInstance("demo", "https://odoo.example.test")
 
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc"):
@@ -227,7 +227,7 @@ async def test_create_blog_post_accepts_blog_without_website(monkeypatch):
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def read(self, model, record_id, fields):
@@ -260,7 +260,7 @@ async def test_get_blog_post_reads_selected_translation(monkeypatch):
 
     class FakeOdoo:
         instance = OdooInstance("demo", "https://odoo.example.test")
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             if model == "blog.post": return [{"id": 55}]
             return [{"id": 9, "code": "sr@latin"}]
@@ -287,7 +287,7 @@ async def test_get_blog_post_reads_selected_translation(monkeypatch):
 @pytest.mark.asyncio
 async def test_get_blog_post_rejects_uninstalled_language_with_clear_error(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             return [{"id": 55}] if model == "blog.post" else []
         async def close(self): pass
@@ -309,7 +309,7 @@ async def test_get_blog_post_translation_terms_returns_primary_terms_and_current
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             if model == "blog.post": return [{"id": 55}]
             return [{"id": 2, "code": "en_US"}, {"id": 3, "code": "es_419"}]
@@ -341,7 +341,7 @@ async def test_get_blog_post_translation_terms_returns_primary_terms_and_current
 @pytest.mark.asyncio
 async def test_set_blog_post_translation_rejects_unknown_content_terms(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             if model == "blog.post": return [{"id": 55}]
             return [{"id": 2, "code": "en_US"}, {"id": 3, "code": "es_419"}]
@@ -375,7 +375,7 @@ async def test_set_blog_post_translation_uses_active_website_language_and_contex
     post_content = {"en_US": "<p>Hello</p>", lang: "<p>Hola</p>"}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc"):
@@ -432,7 +432,7 @@ async def test_set_blog_post_translation_uses_active_website_language_and_contex
 @pytest.mark.asyncio
 async def test_set_blog_post_translation_rejects_language_not_enabled_for_website(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             return [{"id": 55}] if model == "blog.post" else [{"id": 2, "code": "en_US"}, {"id": 3, "code": "es_ES"}]
         async def read(self, model, record_id, fields, context=None):
@@ -464,7 +464,7 @@ async def test_set_blog_post_cover_creates_public_attachment_and_merges_cover(mo
     png = b"\x89PNG\r\n\x1a\n" + b"test"
 
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             if model == "blog.post":
                 return [{"id": 55, "cover_properties": json.dumps(original_cover)}]
@@ -510,7 +510,7 @@ async def test_set_blog_post_cover_removes_new_attachment_when_post_write_fails(
     png = b"\x89PNG\r\n\x1a\ntrailer"
 
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             return [{"id": 55, "cover_properties": "{}"}]
         async def create(self, model, values): return 101
@@ -540,7 +540,7 @@ async def test_schedule_blog_post_sets_utc_date_and_published_state(monkeypatch,
     iso_date = future.isoformat().replace("+00:00", "Z")
 
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             assert model == "blog.post"
             return [{"id": 55, "is_published": False, "published_date": "2020-01-01 00:00:00"}]
@@ -569,7 +569,7 @@ async def test_schedule_blog_post_sets_utc_date_and_published_state(monkeypatch,
 @pytest.mark.parametrize("post_date", ["2020-01-01T00:00:00Z", "2030-01-01T00:00:00"])
 async def test_schedule_blog_post_rejects_nonfuture_or_timezone_free_dates(monkeypatch, post_date):
     class FakeOdoo:
-        def __init__(self, instance): raise AssertionError("validate before contacting Odoo")
+        def __init__(self, instance, company=None, **kwargs): raise AssertionError("validate before contacting Odoo")
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
     tools = tools_for(create_server({"demo": OdooInstance("demo", "https://odoo.example.test")}))
     reset = current_mcp_user.set(mcp_user("blog_scheduler"))
@@ -585,7 +585,7 @@ async def test_schedule_blog_post_rejects_nonfuture_or_timezone_free_dates(monke
 @pytest.mark.asyncio
 async def test_schedule_blog_post_rejects_published_past_post(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             return [{"id": 55, "is_published": True, "published_date": "2020-01-01 00:00:00"}]
         async def write(self, *args, **kwargs): raise AssertionError("must reject before write")
@@ -607,7 +607,7 @@ async def test_schedule_blog_post_rejects_published_past_post(monkeypatch):
 class _CreateOdoo:
     captured: dict = {}
 
-    def __init__(self, instance): self.instance = instance
+    def __init__(self, instance, company=None, **kwargs): self.instance = instance
     async def read(self, model, record_id, fields): return {"id": 20, "website_id": [10, "Main"]}
     async def create(self, model, values):
         _CreateOdoo.captured = values
@@ -654,7 +654,7 @@ async def test_update_blog_post_converts_marked_text_and_keeps_html_default(monk
     writes = []
 
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def search_read(self, model, domain, fields, limit, order="id desc"): return [{"id": 55}]
         async def write(self, model, record_id, values, context=None):
             writes.append(values)
@@ -679,7 +679,7 @@ async def test_update_blog_post_converts_marked_text_and_keeps_html_default(monk
 
 def _translation_odoo(captured):
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def search_read(self, model, domain, fields, limit, order="id desc"):
             if model == "blog.post": return [{"id": 55}]
             return [{"id": 2, "code": "en_US"}, {"id": 3, "code": "es_ES"}]
@@ -749,7 +749,7 @@ async def test_set_blog_post_translation_rejects_mismatched_marked_text_without_
 
 def _primary_lang_odoo(captured):
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def read(self, model, record_id, fields, context=None):
             if model == "blog.blog": return {"id": 20, "website_id": [10, "Main"]}
             return {"language_ids": [2, 3], "default_lang_id": [2, "English"]}
@@ -808,7 +808,7 @@ async def test_update_blog_writes_name_in_active_language(monkeypatch):
     writes = []
 
     class FakeOdoo:
-        def __init__(self, instance): pass
+        def __init__(self, instance, company=None, **kwargs): pass
         async def read(self, model, record_id, fields, context=None):
             if model == "blog.blog": return {"id": 1, "website_id": False}
             return {"language_ids": [2, 3], "default_lang_id": [2, "English"]}

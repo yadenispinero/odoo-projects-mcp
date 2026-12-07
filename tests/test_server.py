@@ -28,7 +28,7 @@ def test_stateless_http_tools_call_works_in_one_authenticated_post(monkeypatch):
     directory = UserDirectory([user], instance_names=["demo"])
 
     class FakeOdoo:
-        def __init__(self, instance): self.instance = instance
+        def __init__(self, instance, company=None, **kwargs): self.instance = instance
         async def search_read(self, *args, **kwargs): return []
         async def close(self): pass
 

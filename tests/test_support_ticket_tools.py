@@ -16,7 +16,7 @@ def viewer():
 
 def fake_odoo(calls, tickets, messages):
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc",

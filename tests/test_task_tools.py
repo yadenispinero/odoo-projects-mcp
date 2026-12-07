@@ -22,7 +22,7 @@ async def test_create_task_sets_assignees(monkeypatch):
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def create(self, model, values):
@@ -54,7 +54,7 @@ async def test_update_task_sets_or_clears_assignees(monkeypatch):
     writes = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def write(self, model, record_id, values):
@@ -82,7 +82,7 @@ async def test_update_task_sets_or_clears_assignees(monkeypatch):
 @pytest.mark.asyncio
 async def test_task_assignee_ids_must_be_positive(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             raise AssertionError("Invalid assignees must be rejected before calling Odoo")
 
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
@@ -102,7 +102,7 @@ async def test_list_task_stages_filters_to_project(monkeypatch):
     captured = {}
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def search_read(self, model, domain, fields, limit, order="id desc", context=None):
@@ -135,7 +135,7 @@ async def test_set_task_stage_rejects_stage_from_other_project(monkeypatch):
     writes = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def read(self, model, record_id, fields, context=None):
@@ -168,7 +168,7 @@ async def test_set_task_stage_writes_stage_from_same_project(monkeypatch):
     calls = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def read(self, model, record_id, fields, context=None):
@@ -198,7 +198,7 @@ async def test_set_task_stage_writes_stage_from_same_project(monkeypatch):
 @pytest.mark.asyncio
 async def test_set_task_state_rejects_non_odoo_states(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             raise AssertionError("Invalid state must be rejected before an Odoo call")
 
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
@@ -220,7 +220,7 @@ async def test_set_task_state_writes_only_an_allowed_state(monkeypatch, state):
     calls = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def write(self, model, record_id, values):
@@ -247,7 +247,7 @@ async def test_archive_tools_write_only_active(monkeypatch):
     calls = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
 
         async def write(self, model, record_id, values):
@@ -282,7 +282,7 @@ async def test_archive_tools_write_only_active(monkeypatch):
 @pytest.mark.asyncio
 async def test_role_boundaries_for_task_lifecycle_tools(monkeypatch):
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             raise AssertionError("Role check must reject before connecting to Odoo")
 
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
@@ -301,7 +301,7 @@ async def test_role_boundaries_for_task_lifecycle_tools(monkeypatch):
             current_mcp_user.reset(reset)
 
     assert {"list_task_stages", "set_task_stage", "set_task_state"} <= ROLE_TOOLS["task_editor"]
-    assert {"archive_task", "unarchive_task"} == ROLE_TOOLS["task_archiver"]
+    assert {"archive_task", "unarchive_task"} == ROLE_TOOLS["task_archiver"] - {"list_companies"}
     assert {"archive_project", "unarchive_project", "list_task_stages"} <= ROLE_TOOLS["project_manager"]
     assert "archive_task" not in ROLE_TOOLS["task_editor"]
     assert "set_task_stage" not in ROLE_TOOLS["task_archiver"]
@@ -316,8 +316,11 @@ async def test_search_archived_option_sets_active_test_context(monkeypatch, enti
     calls = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
+
+        async def fields_get(self, model_name, attributes=None):
+            return {}  # no hour fields on this instance
 
         async def search_read(self, model_name, domain, fields, limit, order="id desc", context=None):
             calls.append((model_name, fields, context))
@@ -348,8 +351,11 @@ async def test_get_archived_task_and_project_use_active_test_false(monkeypatch):
     calls = []
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, company=None, **kwargs):
             self.instance = instance
+
+        async def fields_get(self, model_name, attributes=None):
+            return {}  # no hour fields on this instance
 
         async def read(self, model, record_id, fields, context=None):
             calls.append((model, record_id, fields, context))
@@ -367,7 +373,8 @@ async def test_get_archived_task_and_project_use_active_test_false(monkeypatch):
     finally:
         current_mcp_user.reset(reset)
     assert calls == [
-        ("project.task", 10, ["id", "name", "project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state"],
+        ("project.task", 10, ["id", "name", "project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state",
+                          "priority"],
          {"active_test": False}),
         ("project.project", 20, ["id", "name", "description", "active", "privacy_visibility", "user_id", "partner_id",
                                   "date_start", "date"], {"active_test": False}),

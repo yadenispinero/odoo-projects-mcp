@@ -26,9 +26,39 @@ MAX_LIMIT = 100
 TASK_STATES = frozenset({
     "01_in_progress", "02_changes_requested", "03_approved", "1_done", "1_canceled",
 })
-TASK_FIELDS = [
+# Fields that always exist on project.task and are safe to request on any instance.
+TASK_BASE_FIELDS = [
     "id", "name", "project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state",
+    "priority",
 ]
+# Hours fields of the estimation method: allocated (planned), effective (actual) and
+# remaining. `allocated_hours` belongs to the Project app from Odoo 17 on (Odoo 16 and
+# earlier call it `planned_hours`, which these tools do not handle); `effective_hours`
+# and `remaining_hours` come from Timesheets (hr_timesheet). They must be resolved per
+# instance: requesting a missing field makes Odoo return HTTP 500,
+# so reads include only the ones that actually exist. `allocated_hours` is also checked
+# before writes, with a clear error when it is absent.
+TASK_ESTIMATION_FIELDS = ("allocated_hours", "effective_hours", "remaining_hours")
+# Task priority is a selection whose values differ by version: Odoo 18 and earlier have
+# "0" (normal) and "1" (starred); Odoo 19 has "0" low, "1" medium, "2" high, "3" urgent.
+# Writes validate against the instance's own selection (fields_get).
+TASK_PRIORITY_DESCRIPTION = (
+    'Task priority as the selection key: Odoo 18 and earlier "0" normal or "1" starred; '
+    'Odoo 19 "0" low, "1" medium, "2" high or "3" urgent. Values the instance does not '
+    "offer are rejected before writing."
+)
+
+
+def _task_read_fields(include_description: bool, available_estimation: list[str]) -> list[str]:
+    """Fields for task reads: the always-present base fields plus the estimation fields
+    that exist on this instance. `priority` is part of the base fields."""
+    fields = [f for f in TASK_BASE_FIELDS if f != "description"] if not include_description else list(TASK_BASE_FIELDS)
+    fields.extend(available_estimation)
+    return fields
+
+
+def _available_estimation_fields(metadata: dict[str, Any]) -> list[str]:
+    return [f for f in TASK_ESTIMATION_FIELDS if f in metadata]
 PROJECT_FIELDS = [
     "id", "name", "description", "active", "privacy_visibility", "user_id", "partner_id",
     "date_start", "date",
@@ -530,6 +560,43 @@ def _require_helpdesk_fields(model: str, metadata: dict[str, Any], requested: li
         raise ValueError(f"{model} does not support these fields: {', '.join(missing)}")
 
 
+def _task_priority(value: Any) -> str:
+    """Normalize a priority input ("2" or 2) to its selection key."""
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ValueError("priority must be a selection key such as \"0\" or \"1\"")
+    key = str(value).strip()
+    if not key.isdigit():
+        raise ValueError(f"priority must be a selection key such as \"0\" or \"1\"; got {value!r}")
+    return key
+
+
+async def _check_task_write_fields(api: Any, values: dict[str, Any]) -> None:
+    """Check hours and priority against this instance before writing.
+
+    `allocated_hours` is part of the Project app from Odoo 17 on (older versions name it
+    `planned_hours`). `priority` keys differ by version, so they are checked against the
+    instance's selection. Raises before anything is written.
+    """
+    if "allocated_hours" not in values and "priority" not in values:
+        return
+    metadata = await api.fields_get("project.task", ["type", "selection"])
+    if "allocated_hours" in values and "allocated_hours" not in metadata:
+        raise ValueError(
+            "The Odoo instance has no 'project.task' field allocated_hours; nothing was "
+            "written. 'allocated_hours' is part of the Project app from Odoo 17 on; Odoo 16 "
+            "and earlier call it 'planned_hours', which these tools do not write."
+        )
+    if "priority" in values:
+        selection = (metadata.get("priority") or {}).get("selection") or []
+        keys = [str(item[0]) for item in selection if isinstance(item, (list, tuple)) and item]
+        if keys and values["priority"] not in keys:
+            offered = ", ".join(f'"{key}" ({label})' for key, label in selection)
+            raise ValueError(
+                f"priority {values['priority']!r} is not offered by this Odoo instance; "
+                f"use one of: {offered}. Nothing was written."
+            )
+
+
 def _helpdesk_stage_native_values(values: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
     """Map stable stage inputs to each implementation's field names."""
     result = dict(values)
@@ -780,18 +847,29 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 
     @mcp.tool()
     async def search_tasks(instance: str, ctx: Context, query: str = "", project_id: int | None = None,
-                          limit: int = 20, include_archived: bool = False, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> list[dict[str, Any]]:
-        """Search Odoo tasks by name and optional project."""
+                          limit: int = 20, include_archived: bool = False, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+                          include_description: bool = True, overdue_only: bool = False) -> list[dict[str, Any]]:
+        """Search Odoo tasks by name and optional project.
+
+        include_description defaults to True; set it False to drop the (often large)
+        description field from every row. overdue_only returns only tasks whose
+        date_deadline is before today and whose state is not 1_done or 1_canceled.
+        """
         require_tool_access("search_tasks", instance)
         domain: list = []
         if query:
             domain.append(["name", "ilike", query])
         if project_id is not None:
             domain.append(["project_id", "=", _positive_id(project_id, "project_id")])
+        if overdue_only:
+            today = date.today().isoformat()
+            domain.append(["date_deadline", "<", today])
+            domain.append(["state", "not in", ["1_done", "1_canceled"]])
         api = target(instance, company)
         try:
+            available = _available_estimation_fields(await api.fields_get("project.task"))
             return await api.search_read(
-                "project.task", domain, TASK_FIELDS, _limit(limit),
+                "project.task", domain, _task_read_fields(include_description, available), _limit(limit),
                 context={"active_test": not include_archived},
             )
         finally:
@@ -799,11 +877,17 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 
     @mcp.tool()
     async def get_task(instance: str, task_id: int, ctx: Context, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, Any]:
-        """Get one task by ID."""
+        """Get one task by ID.
+
+        Returns the always-present task fields plus the estimation hours (allocated,
+        effective, remaining) and priority that exist on this Odoo instance.
+        """
         require_tool_access("get_task", instance)
         api = target(instance, company)
         try:
-            return await api.read("project.task", _positive_id(task_id, "task_id"), TASK_FIELDS,
+            available = _available_estimation_fields(await api.fields_get("project.task"))
+            return await api.read("project.task", _positive_id(task_id, "task_id"),
+                                  _task_read_fields(True, available),
                                   context={"active_test": False})
         finally:
             await api.close()
@@ -1637,11 +1721,23 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
     @mcp.tool()
     async def create_task(instance: str, name: str, project_id: int, ctx: Context, description: str = "",
                           date_deadline: str | None = None,
-                          user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, int]:
-        """Create a task with optional assignees, description, and YYYY-MM-DD deadline."""
+                          user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+                          allocated_hours: float | None = None,
+                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None) -> dict[str, int]:
+        """Create a task with optional assignees, description, deadline, hours and priority.
+
+        allocated_hours is a non-negative number of hours (decimals allowed) written to
+        project.task.allocated_hours. priority is a selection key checked against the
+        instance (Odoo 18: "0"/"1" star; Odoo 19: "0" low to "3" urgent); an invalid
+        value is rejected without creating anything.
+        """
         require_tool_access("create_task", instance)
         if not name.strip():
             raise ValueError("name must not be empty")
+        if priority is not None:
+            priority = _task_priority(priority)
+        if allocated_hours is not None:
+            allocated_hours = _positive_number(allocated_hours, "allocated_hours", allow_zero=True)
         values: dict[str, Any] = {"name": name.strip(), "project_id": _positive_id(project_id, "project_id")}
         if description:
             values["description"] = description
@@ -1649,8 +1745,13 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["date_deadline"] = date_deadline
         if user_ids is not None:
             values["user_ids"] = [[6, 0, [_positive_id(user_id, "user_id") for user_id in user_ids]]]
+        if allocated_hours is not None:
+            values["allocated_hours"] = allocated_hours
+        if priority is not None:
+            values["priority"] = priority
         api = target(instance, company)
         try:
+            await _check_task_write_fields(api, values)
             return {"task_id": await api.create("project.task", values)}
         finally:
             await api.close()
@@ -1659,9 +1760,21 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
     async def update_task(instance: str, task_id: int, ctx: Context, name: str | None = None,
                           description: str | None = None, date_deadline: str | None = None,
                           project_id: int | None = None,
-                          user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, bool]:
-        """Update only the supplied task fields."""
+                          user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+                          allocated_hours: float | None = None,
+                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None) -> dict[str, bool]:
+        """Update only the supplied task fields.
+
+        allocated_hours is a non-negative number of hours (decimals allowed) written to
+        project.task.allocated_hours. priority is a selection key checked against the
+        instance (Odoo 18: "0"/"1" star; Odoo 19: "0" low to "3" urgent); an invalid
+        value is rejected before anything is written.
+        """
         require_tool_access("update_task", instance)
+        if priority is not None:
+            priority = _task_priority(priority)
+        if allocated_hours is not None:
+            allocated_hours = _positive_number(allocated_hours, "allocated_hours", allow_zero=True)
         values: dict[str, Any] = {}
         if name is not None:
             if not name.strip():
@@ -1675,10 +1788,15 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["project_id"] = _positive_id(project_id, "project_id")
         if user_ids is not None:
             values["user_ids"] = [[6, 0, [_positive_id(user_id, "user_id") for user_id in user_ids]]]
+        if allocated_hours is not None:
+            values["allocated_hours"] = allocated_hours
+        if priority is not None:
+            values["priority"] = priority
         if not values:
             raise ValueError("Provide at least one field to update")
         api = target(instance, company)
         try:
+            await _check_task_write_fields(api, values)
             return {"updated": await api.write("project.task", _positive_id(task_id, "task_id"), values)}
         finally:
             await api.close()

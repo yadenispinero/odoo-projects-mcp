@@ -9,7 +9,7 @@ The MCP service can read and modify project names, task descriptions, assignment
 ## Questions to answer for each deployment
 
 - Who determines the purpose and means of processing, and what are the controller/processor roles?
-- What personal or commercially sensitive data can appear in project, task, support ticket, purchase, supplier, customer, and page fields?
+- What personal or commercially sensitive data can appear in project, task, support ticket, purchase, supplier, customer, page, and mail activity (follow-up summary and note) fields?
 - Which lawful basis and notices apply to each purpose?
 - Which client and AI provider receive tool results, where are they hosted, and what are their retention and training settings?
 - What data is necessary for each tool, and can fields or outputs be reduced further?
@@ -20,6 +20,7 @@ The MCP service can read and modify project names, task descriptions, assignment
 ## Existing design choices
 
 - Tools return selected fields rather than arbitrary model records.
+- Mail activity tools reach only an allowlist of business models (leads, contacts, projects, tasks, support tickets, purchase orders); activities on HR, applicant or other models are refused even when the Odoo user could read them.
 - MCP callers receive only the tools allowed by their assigned roles.
 - Odoo permissions and record rules remain active.
 - Tokens and Odoo API keys are intended to remain server-side.

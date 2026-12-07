@@ -9,8 +9,8 @@ from odoo_mcp.server import create_server
 IR_MODEL = {"crm.lead": 100, "res.partner": 101}
 
 ACTIVITY_TYPE_ROWS = [
-    {"id": 1, "name": "Email", "res_model": None},      # global type
-    {"id": 2, "name": "Call", "res_model": None},       # global type
+    {"id": 1, "name": "Email", "res_model": False},     # global type (Odoo returns False)
+    {"id": 2, "name": "Call", "res_model": False},      # global type
     {"id": 3, "name": "WhatsApp", "res_model": "crm.lead"},
     {"id": 4, "name": "Quote", "res_model": "res.partner"},
 ]
@@ -30,8 +30,35 @@ class FakeOdoo:
     async def close(self):
         pass
 
+    # Field metadata per Odoo version; tests switch ``version``.
+    version = 19
+
     async def fields_get(self, model, attributes=None):
+        if model == "mail.activity":
+            names = ["id", "res_model", "res_id", "res_model_id", "activity_type_id", "user_id",
+                     "date_deadline", "summary", "note", "state"]
+            if FakeOdoo.version >= 17:
+                names.append("active")
+            return {name: {"type": "char"} for name in names}
+        if model == "mail.activity.type":
+            names = ["id", "name", "res_model"]
+            if FakeOdoo.version in (17, 18):
+                names.append("keep_done")
+            return {name: {"type": "char"} for name in names}
         return {}
+
+    def _render(self, model, row, field):
+        """Render many2one values as Odoo does: ``[id, display_name]`` or False."""
+        many2one = {("mail.activity", "activity_type_id"): "mail.activity.type",
+                    ("mail.activity", "user_id"): "res.users"}
+        value = row.get(field)
+        relation = many2one.get((model, field))
+        if relation is None:
+            return value
+        if not value:
+            return False
+        name = next((r.get("name") for r in FakeOdoo.data.get(relation, []) if r["id"] == value), None)
+        return [value, name]
 
     def _matches(self, row, domain):
         def parse(i):
@@ -77,13 +104,15 @@ class FakeOdoo:
             rows = [r for r in rows if r.get("active", True)]
         if order.startswith("id "):
             rows.sort(key=lambda r: r["id"], reverse=order.startswith("id desc"))
-        return [{f: row.get(f) for f in fields} for row in rows[offset:offset + limit]]
+        if model == "mail.activity":
+            assert "active" not in fields or FakeOdoo.version >= 17, "active missing before 17"
+        return [{f: self._render(model, row, f) for f in fields} for row in rows[offset:offset + limit]]
 
     async def read(self, model, record_id, fields, context=None):
         FakeOdoo.calls.append(("read", model, record_id, context))
         for row in FakeOdoo.data.get(model, []):
             if row["id"] == record_id:
-                return {f: row.get(f) for f in fields}
+                return {f: self._render(model, row, f) for f in fields}
         raise OdooApiError(f"No {model} record found with id {record_id}")
 
     async def create(self, model, values, context=None):
@@ -109,10 +138,15 @@ class FakeOdoo:
         FakeOdoo.calls.append(("call", model, method, payload))
         if method == "action_feedback":
             aid = payload["ids"][0]
-            for row in FakeOdoo.data.get(model, []):
-                if row["id"] == aid:
-                    row["active"] = False
-                    break
+            rows = FakeOdoo.data.get(model, [])
+            row = next(r for r in rows if r["id"] == aid)
+            typ = next(t for t in FakeOdoo.data["mail.activity.type"]
+                       if t["id"] == row["activity_type_id"])
+            keep = FakeOdoo.version >= 19 or (FakeOdoo.version >= 17 and typ.get("keep_done"))
+            if keep:
+                row["active"] = False
+            else:
+                rows.remove(row)
             return 5000
         raise AssertionError(f"unsupported {model}.{method}")
 
@@ -121,11 +155,12 @@ class FakeOdoo:
 def odoo(monkeypatch):
     FakeOdoo.calls = []
     FakeOdoo._counters = {}
+    FakeOdoo.version = 19
     FakeOdoo.data = {
         "ir.model": [{"id": value, "model": key} for key, value in IR_MODEL.items()],
         "mail.activity.type": list(ACTIVITY_TYPE_ROWS),
         "res.users": [{"id": 5, "name": "Admin"}, {"id": 6, "name": "Sales"}],
-        "crm.lead": [{"id": 291, "name": "Carmen Celada"}],
+        "crm.lead": [{"id": 291, "name": "Test Lead"}],
         "mail.activity": [],
     }
     monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
@@ -166,8 +201,11 @@ async def test_list_activity_types_includes_global_and_model_types(odoo):
 
 @pytest.mark.asyncio
 async def test_list_activity_types_rejects_unknown_model(odoo):
-    with pytest.raises(ActivityToolError, match="Unknown"):
+    with pytest.raises(ActivityToolError, match="only available"):
         await call("list_activity_types", model="bogus.model")
+    # Allowed but not installed on this instance (no helpdesk module).
+    with pytest.raises(ActivityToolError, match="Unknown"):
+        await call("list_activity_types", model="helpdesk.ticket")
 
 
 @pytest.mark.asyncio
@@ -317,7 +355,7 @@ async def test_update_activity_requires_a_field(odoo):
 async def test_mark_activity_done_calls_action_feedback(odoo):
     created = await call("create_activity", record_id=291, activity_type_id=3)
     res = await call("mark_activity_done", activity_id=created["id"], note="Done by chat")
-    assert res == {"done": created["id"]}
+    assert res == {"done": created["id"], "kept": True}
     call_call = calls("call")[-1]
     assert call_call[1] == "mail.activity" and call_call[2] == "action_feedback"
     assert call_call[3] == {"ids": [created["id"]], "feedback": "Done by chat"}
@@ -352,3 +390,77 @@ async def test_role_guards_writes(odoo):
     with pytest.raises(PermissionError):
         await call("create_activity", role="viewer", record_id=291, activity_type_id=3)
     assert creates("mail.activity") == []
+
+
+@pytest.mark.asyncio
+async def test_create_activity_accepts_global_type_by_name_and_id(odoo):
+    by_name = await call("create_activity", record_id=291, activity_type_id="Call")
+    by_id = await call("create_activity", record_id=291, activity_type_id=1)
+    assert by_name["activity_type_id"] == 2 and by_id["activity_type_id"] == 1
+
+
+@pytest.mark.asyncio
+async def test_search_activities_by_global_type(odoo):
+    await call("create_activity", record_id=291, activity_type_id="Email", summary="E")
+    res = await call("search_activities", model="crm.lead", activity_type_id="Email",
+                     record_id=291)
+    assert [r["summary"] for r in res] == ["E"]
+    assert res[0]["activity_type_id"] == 1 and res[0]["activity_type"] == "Email"
+
+
+@pytest.mark.asyncio
+async def test_activity_tools_refuse_models_outside_allowlist(odoo):
+    FakeOdoo.data["ir.model"].append({"id": 150, "model": "hr.employee"})
+    FakeOdoo.data["hr.employee"] = [{"id": 7, "name": "Someone"}]
+    with pytest.raises(ActivityToolError, match="only available"):
+        await call("create_activity", model="hr.employee", record_id=7, activity_type_id=1)
+    with pytest.raises(ActivityToolError, match="only available"):
+        await call("search_activities", model="hr.employee", record_id=7)
+    assert creates("mail.activity") == []
+
+
+@pytest.mark.asyncio
+async def test_search_by_type_only_ignores_other_models(odoo):
+    FakeOdoo.data["mail.activity"].append({
+        "id": 50, "res_model": "hr.employee", "res_id": 7, "activity_type_id": 1,
+        "summary": "private", "active": True})
+    await call("create_activity", record_id=291, activity_type_id=1, summary="lead")
+    res = await call("search_activities", activity_type_id=1)
+    assert [r["summary"] for r in res] == ["lead"]
+
+
+@pytest.mark.asyncio
+async def test_update_and_done_refuse_activity_on_other_model(odoo):
+    FakeOdoo.data["mail.activity"].append({
+        "id": 50, "res_model": "hr.employee", "res_id": 7, "activity_type_id": 1, "active": True})
+    with pytest.raises(ActivityToolError, match="do not manage"):
+        await call("update_activity", activity_id=50, summary="X")
+    with pytest.raises(ActivityToolError, match="do not manage"):
+        await call("mark_activity_done", activity_id=50)
+    assert calls("call") == [] and calls("write") == []
+
+
+@pytest.mark.asyncio
+async def test_mark_done_reports_deletion_on_odoo_18_without_keep_done(odoo):
+    FakeOdoo.version = 18
+    created = await call("create_activity", record_id=291, activity_type_id=3)
+    assert (await call("mark_activity_done", activity_id=created["id"]))["kept"] is False
+    assert all(r["id"] != created["id"] for r in FakeOdoo.data["mail.activity"])
+
+
+@pytest.mark.asyncio
+async def test_mark_done_reports_archive_on_odoo_18_with_keep_done(odoo):
+    FakeOdoo.version = 18
+    next(t for t in FakeOdoo.data["mail.activity.type"] if t["id"] == 3)["keep_done"] = True
+    created = await call("create_activity", record_id=291, activity_type_id=3)
+    assert (await call("mark_activity_done", activity_id=created["id"]))["kept"] is True
+
+
+@pytest.mark.asyncio
+async def test_activities_work_without_active_field_on_odoo_16(odoo):
+    FakeOdoo.version = 16
+    created = await call("create_activity", record_id=291, activity_type_id=3, summary="Old")
+    res = await call("search_activities", model="crm.lead", record_id=291)
+    assert res[0]["summary"] == "Old" and res[0]["active"] is True
+    await call("update_activity", activity_id=created["id"], summary="New")
+    assert (await call("mark_activity_done", activity_id=created["id"]))["kept"] is False

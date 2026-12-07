@@ -3,9 +3,13 @@
 These tools let Claude plan and maintain the ``mail.activity`` follow-ups that live in a
 record's chatter (central model ``mail.activity``, linked by ``res_model`` + ``res_id``).
 Activity types live in ``mail.activity.type`` and carry the model they apply to via
-``res_model``. There is no generic model access: types are resolved by name or id, and
-relations are checked for existence before use. Activities are never deleted; marking one
-done archives it and posts its note to the chatter (Odoo's ``action_feedback``).
+``res_model``. There is no generic model access: only the models in ``ACTIVITY_MODELS``
+are reachable, types are resolved by name or id, and relations are checked for existence
+before use. The tools never delete activities themselves. Marking one done calls Odoo's
+``action_feedback``, which posts the note to the chatter; what happens to the activity
+record then depends on the Odoo version: Odoo 19 always archives it, Odoo 17/18 archive it
+only when its type has ``keep_done`` and delete it otherwise, and Odoo 16 and earlier
+(no ``active`` field) always delete it. The chatter message is kept in every case.
 """
 
 from __future__ import annotations
@@ -27,7 +31,21 @@ IR_MODEL_MODEL = "ir.model"
 USERS_MODEL = "res.users"
 
 DEFAULT_MODEL = "crm.lead"
-MAX_LIMIT = 1000
+# Business models whose activities the tools may read or write. Anything else (HR,
+# applicants, accounting...) is refused even if it exists in ``ir.model``.
+ACTIVITY_MODELS = (
+    "crm.lead",
+    "res.partner",
+    "project.project",
+    "project.task",
+    "helpdesk.ticket",
+    "purchase.order",
+)
+MAX_LIMIT = 100
+ACTIVITY_READ_FIELDS = (
+    "id", "res_model", "res_id", "activity_type_id", "user_id",
+    "date_deadline", "summary", "note", "state", "active",
+)
 
 COMPANY_DESCRIPTION = (
     "Exact Odoo company name. Required when multiple companies are available; "
@@ -74,6 +92,20 @@ def _offset(value: int) -> int:
     return offset
 
 
+def _many2one(value: Any) -> tuple[int | None, str | None]:
+    """Split an Odoo many2one value (``[id, name]``, an id or ``False``) into id and name."""
+    if isinstance(value, (list, tuple)) and value:
+        return value[0], (value[1] if len(value) > 1 else None)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value, None
+    return None, None
+
+
+async def _activity_fields(api: OdooJson2) -> set[str]:
+    """Fields of ``mail.activity`` on this instance (``active`` is missing before Odoo 17)."""
+    return set(await api.fields_get(ACTIVITY_MODEL, ["type"]))
+
+
 def _validate_date(value: str, label: str) -> str:
     try:
         date_cls.fromisoformat(value)
@@ -89,6 +121,11 @@ async def _validate_model(
     if not isinstance(model, str) or not model.strip():
         raise ActivityToolError("invalid_value", "model must be a model name like 'crm.lead'")
     model = model.strip()
+    if model not in ACTIVITY_MODELS:
+        allowed = ", ".join(ACTIVITY_MODELS)
+        raise ActivityToolError(
+            "invalid_value", f"Activities are only available on these models: {allowed}"
+        )
     found = await api.search_read(IR_MODEL_MODEL, [["model", "=", model]], ["id", "model"], 1)
     if not found:
         raise ActivityToolError("invalid_value", f"Unknown Odoo model {model!r}")
@@ -151,7 +188,8 @@ async def _resolve_activity_type(
             )
         typ = types[0]
 
-    if model and typ.get("res_model") not in (None, model):
+    # Odoo returns False (not None) for an empty res_model: those types are global.
+    if model and typ.get("res_model") and typ["res_model"] != model:
         raise ActivityToolError(
             "invalid_value",
             f"Activity type {typ['name']!r} does not apply to model {model}",
@@ -168,39 +206,41 @@ async def _validate_user(api: OdooJson2, user_id: int) -> int:
     return uid
 
 
-async def _enrich_summaries(api: OdooJson2, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Attach human-readable type and assignee names to activity rows."""
-    type_ids = sorted({row["activity_type_id"] for row in rows if row.get("activity_type_id")})
-    user_ids = sorted({row["user_id"] for row in rows if row.get("user_id")})
-    type_names: dict[int, str] = {}
-    if type_ids:
-        for typ in await api.search_read(
-            ACTIVITY_TYPE_MODEL, [["id", "in", type_ids]], ["id", "name"], len(type_ids)
-        ):
-            type_names[typ["id"]] = typ.get("name")
-    user_names: dict[int, str] = {}
-    if user_ids:
-        for user in await api.search_read(
-            USERS_MODEL, [["id", "in", user_ids]], ["id", "name"], len(user_ids)
-        ):
-            user_names[user["id"]] = user.get("name")
-    return [
-        {
+def _summarize(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Flatten many2one pairs into ids and names; Odoo already returns the names."""
+    result = []
+    for row in rows:
+        type_id, type_name = _many2one(row.get("activity_type_id"))
+        user_id, user_name = _many2one(row.get("user_id"))
+        result.append({
             "id": row["id"],
             "res_model": row.get("res_model"),
             "res_id": row.get("res_id"),
-            "activity_type_id": row.get("activity_type_id"),
-            "activity_type": type_names.get(row.get("activity_type_id")),
-            "user_id": row.get("user_id"),
-            "user": user_names.get(row.get("user_id")),
+            "activity_type_id": type_id,
+            "activity_type": type_name,
+            "user_id": user_id,
+            "user": user_name,
             "date_deadline": row.get("date_deadline"),
             "summary": row.get("summary"),
             "note": row.get("note"),
             "state": row.get("state"),
             "active": row.get("active", True),
-        }
-        for row in rows
-    ]
+        })
+    return result
+
+
+async def _kept_when_done(api: OdooJson2, activity: dict[str, Any]) -> bool:
+    """Whether Odoo archives (True) or deletes (False) the activity when marked done."""
+    if "active" not in await _activity_fields(api):
+        return False  # Odoo 16 and earlier: done activities are deleted
+    type_fields = set(await api.fields_get(ACTIVITY_TYPE_MODEL, ["type"]))
+    if "keep_done" not in type_fields:
+        return True  # Odoo 19: always archived
+    type_id, _ = _many2one(activity.get("activity_type_id"))
+    if not type_id:
+        return False
+    typ = await api.read(ACTIVITY_TYPE_MODEL, type_id, ["keep_done"])
+    return bool(typ.get("keep_done"))
 
 
 def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None:
@@ -211,7 +251,9 @@ def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> N
         instance: str, ctx: Context, model: str = DEFAULT_MODEL,
         limit: int = 100, offset: int = 0, company: CompanyArg = None,
     ) -> list[dict[str, Any]]:
-        """List ``mail.activity`` types that apply to a model (default ``crm.lead``). Includes
+        """List ``mail.activity`` types that apply to a model (default ``crm.lead``; allowed:
+        crm.lead, res.partner, project.project, project.task, helpdesk.ticket,
+        purchase.order). Includes
         model-specific types and global types (res_model empty). Returns id and name."""
         require_tool_access("list_activity_types", instance)
         api = target(instance, company)
@@ -243,7 +285,7 @@ def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> N
             )
         api = target(instance, company)
         try:
-            domain: list = []
+            domain: list = [["res_model", "in", list(ACTIVITY_MODELS)]]
             if record_id is not None:
                 if not model:
                     raise ActivityToolError(
@@ -259,13 +301,13 @@ def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> N
                 domain.append(["date_deadline", ">=", _validate_date(date_from, "date_from")])
             if date_to:
                 domain.append(["date_deadline", "<=", _validate_date(date_to, "date_to")])
+            available = await _activity_fields(api)
+            fields = [name for name in ACTIVITY_READ_FIELDS if name in available]
             rows = await api.search_read(
-                ACTIVITY_MODEL, domain,
-                ["id", "res_model", "res_id", "activity_type_id", "user_id",
-                 "date_deadline", "summary", "note", "state", "active"],
+                ACTIVITY_MODEL, domain, fields,
                 _limit(limit), "date_deadline asc, id asc", offset=offset,
             )
-            return await _enrich_summaries(api, rows)
+            return _summarize(rows)
         finally:
             await api.close()
 
@@ -331,9 +373,14 @@ def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> N
         api = target(instance, company)
         try:
             aid = _positive_id(activity_id, "activity_id")
-            activity = await _require_exists(
-                api, ACTIVITY_MODEL, aid, ["id", "active", "state", "res_model", "res_id"], "activity"
-            )
+            fields = ["id", "state", "res_model", "res_id"]
+            if "active" in await _activity_fields(api):
+                fields.append("active")
+            activity = await _require_exists(api, ACTIVITY_MODEL, aid, fields, "activity")
+            if activity.get("res_model") not in ACTIVITY_MODELS:
+                raise ActivityToolError(
+                    "invalid_value", f"activity {aid} is on a model these tools do not manage"
+                )
             if not activity.get("active", True):
                 raise ActivityToolError(
                     "invalid_state",
@@ -367,18 +414,27 @@ def register_activity_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> N
         instance: str, ctx: Context, activity_id: int, note: str | None = None,
         company: CompanyArg = None,
     ) -> dict[str, Any]:
-        """Mark a mail activity as done by calling Odoo ``action_feedback``: archives the
-        activity and posts its note/summary to the document chatter, exactly like the 'Done'
-        button. The activity is never deleted."""
+        """Mark a mail activity as done by calling Odoo ``action_feedback``, exactly like the
+        'Done' button: posts its note/summary to the document chatter. Odoo then archives the
+        activity (Odoo 19; Odoo 17/18 only when its type has keep_done) or deletes it (Odoo
+        17/18 types without keep_done; Odoo 16 and earlier). ``kept`` in the result says
+        whether the activity record is still there (archived)."""
         require_tool_access("mark_activity_done", instance)
         api = target(instance, company)
         try:
             aid = _positive_id(activity_id, "activity_id")
-            await _require_exists(api, ACTIVITY_MODEL, aid, ["id"], "activity")
+            activity = await _require_exists(
+                api, ACTIVITY_MODEL, aid, ["id", "res_model", "activity_type_id"], "activity"
+            )
+            if activity.get("res_model") not in ACTIVITY_MODELS:
+                raise ActivityToolError(
+                    "invalid_value", f"activity {aid} is on a model these tools do not manage"
+                )
+            kept = await _kept_when_done(api, activity)
             payload: dict[str, Any] = {"ids": [aid]}
             if note is not None:
                 payload["feedback"] = note
             await api.call(ACTIVITY_MODEL, "action_feedback", payload)
-            return {"done": aid}
+            return {"done": aid, "kept": kept}
         finally:
             await api.close()

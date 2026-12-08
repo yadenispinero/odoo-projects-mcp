@@ -43,10 +43,13 @@ TASK_ESTIMATION_FIELDS = ("allocated_hours", "effective_hours", "remaining_hours
 # "0" (normal) and "1" (starred); Odoo 19 has "0" low, "1" medium, "2" high, "3" urgent.
 # Writes validate against the instance's own selection (fields_get).
 TASK_PRIORITY_DESCRIPTION = (
-    'Task priority as the selection key: Odoo 18 and earlier "0" normal or "1" starred; '
-    'Odoo 19 "0" low, "1" medium, "2" high or "3" urgent. Values the instance does not '
-    "offer are rejected before writing."
+    "Task priority selection key, validated against this Odoo instance's own selection "
+    "(Odoo 19: \"0\" Low priority, \"1\" Medium priority, \"2\" High priority, \"3\" Urgent). "
+    "Accept the key as text or an integer; an unknown key is rejected before writing."
 )
+# Session cache of project.task.priority values per instance, so reads and writes share
+# one fields_get lookup. Keyed by instance name: {priority_key: priority_label}.
+_PRIORITY_LABELS_CACHE: dict[str, dict[str, str]] = {}
 
 
 def _task_read_fields(include_description: bool, available_estimation: list[str]) -> list[str]:
@@ -59,6 +62,32 @@ def _task_read_fields(include_description: bool, available_estimation: list[str]
 
 def _available_estimation_fields(metadata: dict[str, Any]) -> list[str]:
     return [f for f in TASK_ESTIMATION_FIELDS if f in metadata]
+
+
+def _priority_labels_from_metadata(metadata: dict[str, Any]) -> dict[str, str]:
+    """project.task.priority selection keys and their Odoo labels from field metadata."""
+    selection = (metadata.get("priority") or {}).get("selection") or []
+    return {str(key): str(label) for key, label in selection if isinstance(key, (str, int))}
+
+
+def _cached_priority_labels(instance: str, metadata: dict[str, Any]) -> dict[str, str]:
+    """Priority labels for this instance, read once from fields_get and cached for the
+    session (so reads and writes share one lookup). Returns an empty dict when the
+    instance has no priority field, in which case priority_label is left empty on reads.
+    """
+    labels = _PRIORITY_LABELS_CACHE.get(instance)
+    if labels is None:
+        labels = _priority_labels_from_metadata(metadata)
+        _PRIORITY_LABELS_CACHE[instance] = labels
+    return labels
+
+
+def _add_priority_labels(rows: list[dict[str, Any]], labels: dict[str, str]) -> None:
+    """Attach the Odoo label for each row's priority, next to the priority key."""
+    for row in rows:
+        value = row.get("priority")
+        if value is not None:
+            row["priority_label"] = labels.get(str(value), "")
 PROJECT_FIELDS = [
     "id", "name", "description", "active", "privacy_visibility", "user_id", "partner_id",
     "date_start", "date",
@@ -867,11 +896,14 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             domain.append(["state", "not in", ["1_done", "1_canceled"]])
         api = target(instance, company)
         try:
-            available = _available_estimation_fields(await api.fields_get("project.task"))
-            return await api.search_read(
+            metadata = await api.fields_get("project.task", ["type", "selection"])
+            available = _available_estimation_fields(metadata)
+            rows = await api.search_read(
                 "project.task", domain, _task_read_fields(include_description, available), _limit(limit),
                 context={"active_test": not include_archived},
             )
+            _add_priority_labels(rows, _cached_priority_labels(instance, metadata))
+            return rows
         finally:
             await api.close()
 
@@ -880,15 +912,19 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         """Get one task by ID.
 
         Returns the always-present task fields plus the estimation hours (allocated,
-        effective, remaining) and priority that exist on this Odoo instance.
+        effective, remaining) and priority that exist on this Odoo instance, together with
+        a priority_label carrying the Odoo label for the task's priority.
         """
         require_tool_access("get_task", instance)
         api = target(instance, company)
         try:
-            available = _available_estimation_fields(await api.fields_get("project.task"))
-            return await api.read("project.task", _positive_id(task_id, "task_id"),
+            metadata = await api.fields_get("project.task", ["type", "selection"])
+            available = _available_estimation_fields(metadata)
+            task = await api.read("project.task", _positive_id(task_id, "task_id"),
                                   _task_read_fields(True, available),
                                   context={"active_test": False})
+            _add_priority_labels([task], _cached_priority_labels(instance, metadata))
+            return task
         finally:
             await api.close()
 
@@ -1728,8 +1764,8 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
-        instance (Odoo 18: "0"/"1" star; Odoo 19: "0" low to "3" urgent); an invalid
-        value is rejected without creating anything.
+        instance (Odoo 19: "0" Low priority, "1" Medium priority, "2" High priority,
+        "3" Urgent); an invalid value is rejected without creating anything.
         """
         require_tool_access("create_task", instance)
         if not name.strip():
@@ -1767,8 +1803,8 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
-        instance (Odoo 18: "0"/"1" star; Odoo 19: "0" low to "3" urgent); an invalid
-        value is rejected before anything is written.
+        instance (Odoo 19: "0" Low priority, "1" Medium priority, "2" High priority,
+        "3" Urgent); an invalid value is rejected before anything is written.
         """
         require_tool_access("update_task", instance)
         if priority is not None:

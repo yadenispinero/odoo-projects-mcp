@@ -3,7 +3,7 @@ import pytest
 
 from odoo_mcp.auth import MCPUser, current_mcp_user
 from odoo_mcp.config import OdooInstance
-from odoo_mcp.server import create_server
+from odoo_mcp.server import create_server, _PRIORITY_LABELS_CACHE
 
 
 def tools_for(server):
@@ -86,6 +86,7 @@ class FakeOdoo:
 def tools(monkeypatch):
     CREATED.clear()
     WRITES.clear()
+    _PRIORITY_LABELS_CACHE.clear()
     SHARED_TASKS.clear()
     SHARED_TASKS.update({78: {"id": 78, "name": "Task", "allocated_hours": None,
                               "effective_hours": None, "remaining_hours": None, "priority": "0"}})
@@ -247,3 +248,57 @@ async def test_update_task_reports_missing_allocated_hours_field(tools):
     with pytest.raises(ValueError, match="allocated_hours"):
         await tools["update_task"](instance="demo", task_id=78, allocated_hours=3, ctx=None)
     assert WRITES == []
+
+
+@pytest.mark.asyncio
+async def test_get_task_returns_priority_label(tools):
+    # Acceptance: priority="3" -> priority_label "Urgent".
+    await tools["update_task"](instance="demo", task_id=78, priority="3", ctx=None)
+    task = await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    assert task["priority"] == "3"
+    assert task["priority_label"] == "Urgent"
+
+
+@pytest.mark.asyncio
+async def test_priority_label_follows_instance_labels(tools):
+    # The label comes from Odoo's selection, not from the tool.
+    await tools["update_task"](instance="demo", task_id=78, priority="2", ctx=None)
+    task = await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    assert task["priority"] == "2"
+    assert task["priority_label"] == "High priority"
+    # Rekey the instance's selection; the label tracks it.
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata,
+                                    priority={"type": "selection", "selection": [["1", "Starred"]]})
+    _PRIORITY_LABELS_CACHE.clear()
+    await tools["update_task"](instance="demo", task_id=78, priority="1", ctx=None)
+    task = await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    assert task["priority_label"] == "Starred"
+
+
+@pytest.mark.asyncio
+async def test_priority_rejected_lists_valid_values_with_labels(tools):
+    with pytest.raises(ValueError, match="not offered") as exc:
+        await tools["update_task"](instance="demo", task_id=78, priority="4", ctx=None)
+    message = str(exc.value)
+    for label in ("Low priority", "Medium priority", "High priority", "Urgent"):
+        assert label in message
+    assert "Nothing was written" in message
+    assert WRITES == []
+
+
+@pytest.mark.asyncio
+async def test_search_tasks_returns_priority_label(tools):
+    await tools["update_task"](instance="demo", task_id=78, priority="3", ctx=None)
+    rows = await tools["search_tasks"](instance="demo", ctx=None)
+    assert rows[0]["priority"] == "3"
+    assert rows[0]["priority_label"] == "Urgent"
+
+
+@pytest.mark.asyncio
+async def test_priority_label_cached_across_calls(tools):
+    # The session cache lets reads and writes share one fields_get lookup.
+    await tools["update_task"](instance="demo", task_id=78, priority="1", ctx=None)
+    await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    assert _PRIORITY_LABELS_CACHE["demo"] == {
+        "0": "Low priority", "1": "Medium priority", "2": "High priority", "3": "Urgent",
+    }

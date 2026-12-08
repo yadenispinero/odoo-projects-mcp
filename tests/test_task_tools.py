@@ -374,8 +374,128 @@ async def test_get_archived_task_and_project_use_active_test_false(monkeypatch):
         current_mcp_user.reset(reset)
     assert calls == [
         ("project.task", 10, ["id", "name", "project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state",
-                          "priority"],
+                          "priority", "parent_id"],
          {"active_test": False}),
         ("project.project", 20, ["id", "name", "description", "active", "privacy_visibility", "user_id", "partner_id",
                                   "date_start", "date"], {"active_test": False}),
     ]
+
+
+class FakeTaskWriter:
+    """Records create and write calls on project.task."""
+    created = []
+    writes = []
+
+    def __init__(self, instance, company=None, **kwargs):
+        self.instance = instance
+
+    async def create(self, model, values):
+        self.created.append((model, values))
+        return 200
+
+    async def write(self, model, record_id, values):
+        self.writes.append((model, record_id, values))
+        return True
+
+    async def close(self):
+        pass
+
+
+def _task_writer(monkeypatch):
+    FakeTaskWriter.created, FakeTaskWriter.writes = [], []
+    monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeTaskWriter)
+    return tools_for(create_server({"demo": OdooInstance("demo", "https://odoo.example.test")}))
+
+
+@pytest.mark.asyncio
+async def test_create_task_with_parent(monkeypatch):
+    tools = _task_writer(monkeypatch)
+    reset = current_mcp_user.set(task_editor())
+    try:
+        result = await tools["create_task"](instance="demo", name="Subtask", project_id=3, parent_id=158, ctx=None)
+    finally:
+        current_mcp_user.reset(reset)
+    assert result == {"task_id": 200}
+    assert FakeTaskWriter.created == [
+        ("project.task", {"name": "Subtask", "project_id": 3, "parent_id": 158}),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_create_task_rejects_invalid_parent(monkeypatch):
+    tools = _task_writer(monkeypatch)
+    reset = current_mcp_user.set(task_editor())
+    try:
+        with pytest.raises(ValueError, match="parent_id"):
+            await tools["create_task"](instance="demo", name="Subtask", project_id=3, parent_id=0, ctx=None)
+    finally:
+        current_mcp_user.reset(reset)
+    assert FakeTaskWriter.created == []
+
+
+@pytest.mark.asyncio
+async def test_update_task_sets_and_clears_parent(monkeypatch):
+    tools = _task_writer(monkeypatch)
+    reset = current_mcp_user.set(task_editor())
+    try:
+        await tools["update_task"](instance="demo", task_id=200, parent_id=158, ctx=None)
+        await tools["update_task"](instance="demo", task_id=200, clear_parent=True, ctx=None)
+    finally:
+        current_mcp_user.reset(reset)
+    assert FakeTaskWriter.writes == [
+        ("project.task", 200, {"parent_id": 158}),
+        ("project.task", 200, {"parent_id": False}),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kwargs,message", [
+    ({"parent_id": 158, "clear_parent": True}, "Use either parent_id or clear_parent, not both"),
+    ({"parent_id": 200}, "parent_id must not be the task itself"),
+])
+async def test_update_task_rejects_bad_parent(monkeypatch, kwargs, message):
+    tools = _task_writer(monkeypatch)
+    reset = current_mcp_user.set(task_editor())
+    try:
+        with pytest.raises(ValueError, match=message):
+            await tools["update_task"](instance="demo", task_id=200, ctx=None, **kwargs)
+    finally:
+        current_mcp_user.reset(reset)
+    assert FakeTaskWriter.writes == []
+
+
+@pytest.mark.asyncio
+async def test_get_task_returns_parent_and_subtasks(monkeypatch):
+    calls = []
+
+    class FakeOdoo:
+        def __init__(self, instance, company=None, **kwargs):
+            self.instance = instance
+
+        async def fields_get(self, model_name, attributes=None):
+            return {"parent_id": {"type": "many2one"}, "child_ids": {"type": "one2many"},
+                    "subtask_count": {"type": "integer"}}
+
+        async def read(self, model, record_id, fields, context=None):
+            calls.append(fields)
+            return {"id": record_id, "parent_id": [158, "Parent"], "child_ids": [201, 202], "subtask_count": 2}
+
+        async def search_read(self, model_name, domain, fields, limit, order="id desc", context=None):
+            calls.append(fields)
+            return [{"id": 200, "parent_id": [158, "Parent"]}]
+
+        async def close(self):
+            pass
+
+    monkeypatch.setattr("odoo_mcp.server.OdooJson2", FakeOdoo)
+    tools = tools_for(create_server({"demo": OdooInstance("demo", "https://odoo.example.test")}))
+    reset = current_mcp_user.set(user_for("viewer"))
+    try:
+        task = await tools["get_task"](instance="demo", task_id=200, ctx=None)
+        rows = await tools["search_tasks"](instance="demo", ctx=None)
+    finally:
+        current_mcp_user.reset(reset)
+    assert task["parent_id"] == [158, "Parent"]
+    assert rows[0]["parent_id"] == [158, "Parent"]
+    for fields in calls:
+        assert {"parent_id", "child_ids", "subtask_count"} <= set(fields)

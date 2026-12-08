@@ -29,8 +29,11 @@ TASK_STATES = frozenset({
 # Fields that always exist on project.task and are safe to request on any instance.
 TASK_BASE_FIELDS = [
     "id", "name", "project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state",
-    "priority",
+    "priority", "parent_id",
 ]
+# Subtask fields read when the instance has them: child_ids (the subtasks) and
+# subtask_count. parent_id is in the base fields.
+TASK_SUBTASK_FIELDS = ("child_ids", "subtask_count")
 # Hours fields of the estimation method: allocated (planned), effective (actual) and
 # remaining. `allocated_hours` belongs to the Project app from Odoo 17 on (Odoo 16 and
 # earlier call it `planned_hours`, which these tools do not handle); `effective_hours`
@@ -62,6 +65,10 @@ def _task_read_fields(include_description: bool, available_estimation: list[str]
 
 def _available_estimation_fields(metadata: dict[str, Any]) -> list[str]:
     return [f for f in TASK_ESTIMATION_FIELDS if f in metadata]
+
+
+def _available_subtask_fields(metadata: dict[str, Any]) -> list[str]:
+    return [f for f in TASK_SUBTASK_FIELDS if f in metadata]
 
 
 def _priority_labels_from_metadata(metadata: dict[str, Any]) -> dict[str, str]:
@@ -897,7 +904,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         api = target(instance, company)
         try:
             metadata = await api.fields_get("project.task", ["type", "selection"])
-            available = _available_estimation_fields(metadata)
+            available = _available_estimation_fields(metadata) + _available_subtask_fields(metadata)
             rows = await api.search_read(
                 "project.task", domain, _task_read_fields(include_description, available), _limit(limit),
                 context={"active_test": not include_archived},
@@ -911,15 +918,16 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
     async def get_task(instance: str, task_id: int, ctx: Context, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, Any]:
         """Get one task by ID.
 
-        Returns the always-present task fields plus the estimation hours (allocated,
-        effective, remaining) and priority that exist on this Odoo instance, together with
-        a priority_label carrying the Odoo label for the task's priority.
+        Returns the always-present task fields (including priority and parent_id, the
+        parent task) plus the estimation hours (allocated, effective, remaining) and the
+        subtask fields (child_ids, subtask_count) that exist on this Odoo instance,
+        together with a priority_label carrying the Odoo label for the task's priority.
         """
         require_tool_access("get_task", instance)
         api = target(instance, company)
         try:
             metadata = await api.fields_get("project.task", ["type", "selection"])
-            available = _available_estimation_fields(metadata)
+            available = _available_estimation_fields(metadata) + _available_subtask_fields(metadata)
             task = await api.read("project.task", _positive_id(task_id, "task_id"),
                                   _task_read_fields(True, available),
                                   context={"active_test": False})
@@ -1759,8 +1767,11 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                           date_deadline: str | None = None,
                           user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
                           allocated_hours: float | None = None,
-                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None) -> dict[str, int]:
-        """Create a task with optional assignees, description, deadline, hours and priority.
+                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None,
+                          parent_id: int | None = None) -> dict[str, int]:
+        """Create a task with optional assignees, description, deadline, hours, priority and parent.
+
+        parent_id is the ID of an existing task; the new task is created as its subtask.
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
@@ -1775,6 +1786,8 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         if allocated_hours is not None:
             allocated_hours = _positive_number(allocated_hours, "allocated_hours", allow_zero=True)
         values: dict[str, Any] = {"name": name.strip(), "project_id": _positive_id(project_id, "project_id")}
+        if parent_id is not None:
+            values["parent_id"] = _positive_id(parent_id, "parent_id")
         if description:
             values["description"] = description
         if date_deadline:
@@ -1798,8 +1811,13 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                           project_id: int | None = None,
                           user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
                           allocated_hours: float | None = None,
-                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None) -> dict[str, bool]:
+                          priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None,
+                          parent_id: int | None = None, clear_parent: bool = False) -> dict[str, bool]:
         """Update only the supplied task fields.
+
+        parent_id makes the task a subtask of that task (it cannot be the task itself);
+        clear_parent=True removes the parent so it becomes a top-level task. Use one or
+        the other, not both.
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
@@ -1807,6 +1825,13 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         "3" Urgent); an invalid value is rejected before anything is written.
         """
         require_tool_access("update_task", instance)
+        task_id = _positive_id(task_id, "task_id")
+        if parent_id is not None and clear_parent:
+            raise ValueError("Use either parent_id or clear_parent, not both")
+        if parent_id is not None:
+            parent_id = _positive_id(parent_id, "parent_id")
+            if parent_id == task_id:
+                raise ValueError("parent_id must not be the task itself")
         if priority is not None:
             priority = _task_priority(priority)
         if allocated_hours is not None:
@@ -1828,12 +1853,16 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["allocated_hours"] = allocated_hours
         if priority is not None:
             values["priority"] = priority
+        if parent_id is not None:
+            values["parent_id"] = parent_id
+        if clear_parent:
+            values["parent_id"] = False
         if not values:
             raise ValueError("Provide at least one field to update")
         api = target(instance, company)
         try:
             await _check_task_write_fields(api, values)
-            return {"updated": await api.write("project.task", _positive_id(task_id, "task_id"), values)}
+            return {"updated": await api.write("project.task", task_id, values)}
         finally:
             await api.close()
 

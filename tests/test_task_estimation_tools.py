@@ -35,7 +35,7 @@ SHARED_TASKS: dict[int, dict] = {78: {"id": 78, "name": "Task", "allocated_hours
 
 
 # Base task fields the fake does not list in fields_metadata but that always exist.
-BASE_ONLY = {"project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state"}
+BASE_ONLY = {"project_id", "description", "user_ids", "date_deadline", "stage_id", "active", "state", "parent_id"}
 
 
 class FakeOdoo:

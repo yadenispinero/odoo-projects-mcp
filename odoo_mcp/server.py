@@ -100,6 +100,13 @@ PROJECT_FIELDS = [
     "date_start", "date",
 ]
 PAGE_FIELDS = ["id", "name", "url", "is_published", "view_id", "website_id"]
+# website.seo.metadata mixin fields on website.page (and blog.post): translatable SEO
+# text. Title and description are required to exist and be translatable; og_img is
+# optional and only reported when present.
+SEO_META_FIELDS = ("website_meta_title", "website_meta_description", "website_meta_keywords",
+                   "website_meta_og_img")
+SEO_TITLE_MAX = 60
+SEO_DESCRIPTION_MAX = 160
 BLOG_POST_FIELDS = [
     "id", "name", "subtitle", "content", "blog_id", "tag_ids", "author_id", "website_id",
     "website_meta_title", "website_meta_description", "website_meta_keywords", "website_meta_og_img",
@@ -508,6 +515,52 @@ async def _website_url_base(api: OdooJson2, website_id: int) -> str:
     if isinstance(domain, str) and domain and not domain.startswith(("https://", "http://")):
         domain = "https://" + domain
     return domain.rstrip("/") + "/"
+
+
+def _seo_value_matches(current: Any, old_value: str) -> bool:
+    """True when the current SEO value equals old_value (None current means empty)."""
+    if current is None:
+        return old_value in (None, "")
+    return str(current) == old_value
+
+
+async def _page_seo_fields(api: OdooJson2) -> list[str]:
+    """Return the translatable SEO metadata fields on website.page, validated with fields_get.
+
+    The three text fields (title, description, keywords) must exist and be translatable on
+    this Odoo instance; website_meta_og_img is included only when it also exists and is
+    translatable. Raises a clear error otherwise so writes never target a missing field.
+    """
+    metadata = await api.fields_get("website.page", ["type", "translate"])
+    available: list[str] = []
+    for field in ("website_meta_title", "website_meta_description", "website_meta_keywords"):
+        info = metadata.get(field)
+        if not isinstance(info, dict) or not info.get("translate"):
+            raise OdooApiError(
+                f"Field {field!r} is missing or not translatable on website.page in this "
+                f"Odoo instance; cannot apply SEO metadata changes"
+            )
+        available.append(field)
+    og_info = metadata.get("website_meta_og_img")
+    if isinstance(og_info, dict) and og_info.get("translate"):
+        available.append("website_meta_og_img")
+    return available
+
+
+def _page_seo_warnings(field: str, new_value: str) -> list[str]:
+    """Return non-blocking length warnings for a new SEO value."""
+    warnings: list[str] = []
+    if field == "website_meta_title" and len(new_value) > SEO_TITLE_MAX:
+        warnings.append(
+            f"website_meta_title is {len(new_value)} characters "
+            f"(recommended max {SEO_TITLE_MAX})"
+        )
+    if field == "website_meta_description" and len(new_value) > SEO_DESCRIPTION_MAX:
+        warnings.append(
+            f"website_meta_description is {len(new_value)} characters "
+            f"(recommended max {SEO_DESCRIPTION_MAX})"
+        )
+    return warnings
 
 
 _COVER_IMAGE_URL = re.compile(r"url\(\s*['\"]?([^'\")]+)['\"]?\s*\)")
@@ -2814,6 +2867,136 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                 }, "proposed": proposed, "count": len(proposed)}
             await api.update_field_translations("ir.ui.view", view_id, "arch_db", translations)
             return {"dry_run": False, "updated": True, "applied": proposed}
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def get_page_seo(
+        instance: str, page_id: int, ctx: Context,
+        langs: Annotated[str | None, Field(description="Comma-separated Odoo lang codes to include, e.g. 'es_ES,en_US'. Omit to use the website's active languages.")] = None,
+        company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+    ) -> dict[str, Any]:
+        """Read the SEO metadata of a website page per language, without changing anything.
+
+        Returns website_meta_title, website_meta_description and website_meta_keywords (and
+        website_meta_og_img when present) for each requested language, or the website's
+        active languages plus the en_US source when langs is omitted. Each language is read
+        with Odoo's lang context. Never writes.
+        """
+        require_tool_access("get_page_seo", instance)
+        page_id = _positive_id(page_id, "page_id")
+        requested = [lang.strip() for lang in langs.split(",") if lang.strip()] if langs else None
+        if requested:
+            for lang in requested:
+                _validate_lang_code(lang)
+        api = target(instance, company)
+        try:
+            page = await api.read("website.page", page_id,
+                                  ["id", "name", "url", "is_published", "website_id"])
+            website_id = _relation_id(page.get("website_id"))
+            if not website_id:
+                raise ValueError("Page has no website; SEO metadata is not applicable")
+            fields = await _page_seo_fields(api)
+            source_lang, languages = await _page_languages(api, website_id, requested)
+            seo: dict[str, dict[str, Any]] = {}
+            for lang in languages:
+                values = await api.read("website.page", page_id, fields, context={"lang": lang})
+                seo[lang] = {field: values.get(field) for field in fields}
+            return {
+                "page": {k: page.get(k) for k in ("id", "name", "url", "is_published")},
+                "source_language": source_lang,
+                "languages": languages,
+                "fields": fields,
+                "seo": seo,
+            }
+        finally:
+            await api.close()
+
+    @mcp.tool()
+    async def update_page_seo(
+        instance: str, page_id: int, changes: list[dict[str, Any]], ctx: Context,
+        dry_run: bool = True,
+        company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
+    ) -> dict[str, Any]:
+        """Change a website page's SEO metadata, field by field and language by language.
+
+        Each change is {"lang": <code>, "field": "website_meta_title"|"website_meta_description"
+        |"website_meta_keywords"|"website_meta_og_img", "old_value": <current text>,
+        "new_value": <replacement>}. old_value must match the current value in that language
+        exactly; a mismatch is rejected instead of silently ignored. Fields are written with
+        the language context, so a published page can be edited (metadata does not change the
+        visible content). Length advisories (title > 60, description > 160) are reported but
+        never block. dry_run returns the proposed diff without writing.
+        """
+        require_tool_access("update_page_seo", instance)
+        page_id = _positive_id(page_id, "page_id")
+        if not isinstance(changes, list) or not changes:
+            raise ValueError("changes must be a non-empty list")
+        for i, change in enumerate(changes):
+            if not isinstance(change, dict):
+                raise ValueError(f"changes[{i}] must be an object")
+            lang = change.get("lang")
+            if not isinstance(lang, str):
+                raise ValueError(f"changes[{i}].lang must be a language code")
+            _validate_lang_code(lang)
+            field = change.get("field")
+            if not isinstance(field, str) or field not in SEO_META_FIELDS:
+                raise ValueError(
+                    f"changes[{i}].field must be one of {', '.join(SEO_META_FIELDS)}"
+                )
+            old = change.get("old_value")
+            new = change.get("new_value")
+            if not isinstance(old, str) or not isinstance(new, str):
+                raise ValueError("changes[{i}].old_value and .new_value must be strings")
+        api = target(instance, company)
+        try:
+            page = await api.read("website.page", page_id,
+                                  ["id", "name", "url", "is_published", "website_id"])
+            website_id = _relation_id(page.get("website_id"))
+            if not website_id:
+                raise ValueError("Page has no website; SEO metadata is not applicable")
+            fields = await _page_seo_fields(api)
+            valid_fields = set(fields)
+            _source_lang, _ = await _page_languages(api, website_id, None)
+            proposed: list[dict[str, Any]] = []
+            warnings: list[str] = []
+            for i, change in enumerate(changes):
+                lang = change["lang"]
+                field = change["field"]
+                old = change["old_value"]
+                new = change["new_value"]
+                if field not in valid_fields:
+                    raise OdooApiError(
+                        f"changes[{i}].field {field!r} is not a translatable SEO field on this instance"
+                    )
+                current = await api.read("website.page", page_id, [field], context={"lang": lang})
+                current = current.get(field)
+                if not _seo_value_matches(current, old):
+                    raise ValueError(
+                        f"changes[{i}]: old_value {old!r} does not match the current "
+                        f"{field} in {lang} ({current!r})"
+                    )
+                warnings.extend(_page_seo_warnings(field, new))
+                proposed.append({
+                    "index": i, "lang": lang, "field": field,
+                    "old_value": old, "new_value": new,
+                })
+            if dry_run:
+                return {"dry_run": True, "page": {
+                    "id": page.get("id"), "name": page.get("name"),
+                    "url": page.get("url"), "is_published": page.get("is_published"),
+                }, "proposed": proposed, "count": len(proposed), "warnings": warnings}
+            by_lang: dict[str, list[tuple[str, Any]]] = {}
+            for item in proposed:
+                by_lang.setdefault(item["lang"], []).append((item["field"], item["new_value"]))
+            applied: list[dict[str, Any]] = []
+            for lang, pairs in by_lang.items():
+                values = {field: value for field, value in pairs}
+                await api.write("website.page", page_id, values, context={"lang": lang})
+                for field, value in pairs:
+                    applied.append({"lang": lang, "field": field, "new_value": value})
+            return {"dry_run": False, "updated": True, "applied": applied,
+                    "count": len(applied), "warnings": warnings}
         finally:
             await api.close()
 

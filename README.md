@@ -94,6 +94,16 @@ Website pages store their text in the page's own `ir.ui.view` arch (`view_id`), 
 
 **Safety.** `update_page_texts` refuses to edit a published page; unpublish it or apply the change on a disposable copy first. It validates the requested `lang` against the website's active languages and rejects unknown ones.
 
+## Website page SEO
+
+Website pages carry translatable SEO metadata (the `website.seo.metadata` mixin: `website_meta_title`, `website_meta_description`, `website_meta_keywords`, and `website_meta_og_img` when present). `get_page_seo` reads those values per language without changing anything; `update_page_seo` changes them, field by field and language by language.
+
+**`get_page_seo(instance, page_id, langs?)`.** Returns the title, description and keywords (plus og image when present) for each requested language, or the website's active languages plus the `en_US` source when `langs` is omitted. Each language is read with Odoo's lang context. Never writes.
+
+**`update_page_seo(instance, page_id, changes, dry_run=True).`** Each change is `{"lang": <code>, "field": "website_meta_title"|"website_meta_description"|"website_meta_keywords"|"website_meta_og_img", "old_value": <current text>, "new_value": <replacement>}`. `old_value` must match the current value in that language exactly; a mismatch is rejected instead of silently ignored. Because fields are written with the lang context, a published page can be edited (metadata does not change the visible content). `dry_run=True` (the default) returns the proposed diff without writing; `dry_run=False` groups the writes by language and applies them. Length advisories (title > 60 chars, description > 160) are reported but never block. The three text fields must exist and be translatable on the target instance; otherwise the tool reports a clear error and writes nothing.
+
+**Use these tools, not `update_page_content`, for SEO metadata.** `update_page_content` replaces whole fields and is meant for entire field values, not for the translatable SEO text. To change SEO metadata, use `get_page_seo` to see the current per-language values, then `update_page_seo` with matching `old_value`s.
+
 - Authenticate MCP users with bearer tokens and grant permissions through named roles.
 - Manage Odoo connections, users, roles, token rotation, and revocation in a local admin page.
 - List Odoo companies available to the technical user and apply an explicit company context to business tools.

@@ -33,6 +33,7 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
             "search_pages",
             "get_page",
             "get_page_texts",
+            "get_page_seo",
         }
     ),
     "task_editor": frozenset({
@@ -61,6 +62,8 @@ ROLE_TOOLS: dict[str, frozenset[str]] = {
         "update_page_content",
         "get_page_texts",
         "update_page_texts",
+        "get_page_seo",
+        "update_page_seo",
     }),
     "publisher": frozenset({"publish_page", "unpublish_page"}),
     "blog_editor": frozenset({

@@ -50,9 +50,26 @@ TASK_PRIORITY_DESCRIPTION = (
     "(Odoo 19: \"0\" Low priority, \"1\" Medium priority, \"2\" High priority, \"3\" Urgent). "
     "Accept the key as text or an integer; an unknown key is rejected before writing."
 )
+# Recurrence fields make a task repeat on a schedule (planning/task_recurrence).
+# repeat_interval is a positive integer, repeat_unit is a selection (day/week/month/year),
+# repeat_type is a selection (forever/until), and repeat_until is an ISO date required when
+# repeat_type is "until". All are validated against the instance and rejected before writing.
+RECURRENCE_DESCRIPTION = (
+    "Task recurrence: recurring_task (true/false), repeat_interval (positive integer), "
+    "repeat_unit selection (\"day\", \"week\", \"month\", \"year\"), repeat_type selection "
+    "(\"forever\", \"until\"), and repeat_until (YYYY-MM-DD date, required when repeat_type is "
+    "\"until\"). Validated against this Odoo instance; unknown values are rejected before writing."
+)
 # Session cache of project.task.priority values per instance, so reads and writes share
 # one fields_get lookup. Keyed by instance name: {priority_key: priority_label}.
 _PRIORITY_LABELS_CACHE: dict[str, dict[str, str]] = {}
+# Optional task fields resolved per instance with fields_get (they may not exist on every
+# Odoo): task dependencies (project_task_dependency) and the recurrence fields
+# (planning/task_recurrence) that make a task repeat on a schedule. depend_on_ids is a
+# many2many to project.task, set with Odoo's command protocol [[6, 0, ids]] (the complete
+# dependency list); the recurrence fields configure the repeat schedule.
+TASK_OPTIONAL_FIELDS = ("depend_on_ids", "recurring_task", "repeat_interval",
+                        "repeat_unit", "repeat_type", "repeat_until")
 
 
 def _task_read_fields(include_description: bool, available_estimation: list[str]) -> list[str]:
@@ -69,6 +86,35 @@ def _available_estimation_fields(metadata: dict[str, Any]) -> list[str]:
 
 def _available_subtask_fields(metadata: dict[str, Any]) -> list[str]:
     return [f for f in TASK_SUBTASK_FIELDS if f in metadata]
+
+
+def _available_task_optional_fields(metadata: dict[str, Any]) -> list[str]:
+    """Task dependency and recurrence fields that exist on this instance."""
+    return [f for f in TASK_OPTIONAL_FIELDS if f in metadata]
+
+
+def _task_recurrence_interval(value: Any, label: str = "repeat_interval") -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(f"{label} must be a positive integer")
+    if value < 1:
+        raise ValueError(f"{label} must be a positive integer")
+    return value
+
+
+def _task_selection_keys(metadata: dict[str, Any], field: str) -> list[str]:
+    selection = (metadata.get(field) or {}).get("selection") or []
+    return [str(item[0]) for item in selection if isinstance(item, (list, tuple)) and item]
+
+
+def _check_task_selection(metadata: dict[str, Any], field: str, value: Any, label: str) -> None:
+    """Reject a selection key this instance does not offer for the given recurrence field."""
+    keys = _task_selection_keys(metadata, field)
+    if keys and str(value) not in keys:
+        offered = ", ".join(f'"{key}"' for key in keys)
+        raise ValueError(
+            f"{label} {value!r} is not offered by {field} on this Odoo instance; "
+            f"use one of: {offered}. Nothing was written."
+        )
 
 
 def _priority_labels_from_metadata(metadata: dict[str, Any]) -> dict[str, str]:
@@ -664,13 +710,17 @@ def _task_priority(value: Any) -> str:
 
 
 async def _check_task_write_fields(api: Any, values: dict[str, Any]) -> None:
-    """Check hours and priority against this instance before writing.
+    """Check task write fields against this instance before writing.
 
     `allocated_hours` is part of the Project app from Odoo 17 on (older versions name it
     `planned_hours`). `priority` keys differ by version, so they are checked against the
-    instance's selection. Raises before anything is written.
+    instance's selection. `depend_on_ids` is a many2many set with Odoo's command protocol
+    `[[6, 0, ids]]`, and the recurrence fields (`recurring_task`, `repeat_interval`,
+    `repeat_unit`, `repeat_type`, `repeat_until`) may not exist or may offer different
+    selection keys on every instance; all are validated against the instance's own
+    fields_get. Raises before anything is written.
     """
-    if "allocated_hours" not in values and "priority" not in values:
+    if not (set(values) & {"allocated_hours", "priority", "depend_on_ids", *TASK_OPTIONAL_FIELDS}):
         return
     metadata = await api.fields_get("project.task", ["type", "selection"])
     if "allocated_hours" in values and "allocated_hours" not in metadata:
@@ -688,6 +738,43 @@ async def _check_task_write_fields(api: Any, values: dict[str, Any]) -> None:
                 f"priority {values['priority']!r} is not offered by this Odoo instance; "
                 f"use one of: {offered}. Nothing was written."
             )
+    if "depend_on_ids" in values and "depend_on_ids" not in metadata:
+        raise ValueError(
+            "The Odoo instance has no 'project.task' field depend_on_ids; nothing was "
+            "written. Task dependencies come from the project_task_dependency module."
+        )
+    if "recurring_task" in values:
+        if "recurring_task" not in metadata:
+            raise ValueError(
+                "The Odoo instance has no 'project.task' field recurring_task; nothing was "
+                "written. Recurrence comes from the planning/task_recurrence module."
+            )
+        if not isinstance(values["recurring_task"], bool):
+            raise ValueError("recurring_task must be true or false")
+    if "repeat_interval" in values and "repeat_interval" not in metadata:
+        raise ValueError(
+            "The Odoo instance has no 'project.task' field repeat_interval; nothing was "
+            "written."
+        )
+    if "repeat_unit" in values:
+        if "repeat_unit" not in metadata:
+            raise ValueError(
+                "The Odoo instance has no 'project.task' field repeat_unit; nothing was "
+                "written."
+            )
+        _check_task_selection(metadata, "repeat_unit", values["repeat_unit"], "repeat_unit")
+    if "repeat_type" in values:
+        if "repeat_type" not in metadata:
+            raise ValueError(
+                "The Odoo instance has no 'project.task' field repeat_type; nothing was "
+                "written."
+            )
+        _check_task_selection(metadata, "repeat_type", values["repeat_type"], "repeat_type")
+    if "repeat_until" in values and "repeat_until" not in metadata:
+        raise ValueError(
+            "The Odoo instance has no 'project.task' field repeat_until; nothing was "
+            "written."
+        )
 
 
 def _helpdesk_stage_native_values(values: dict[str, Any], metadata: dict[str, Any]) -> dict[str, Any]:
@@ -947,6 +1034,9 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         include_description defaults to True; set it False to drop the (often large)
         description field from every row. overdue_only returns only tasks whose
         date_deadline is before today and whose state is not 1_done or 1_canceled.
+        Every row also carries the task dependencies (depend_on_ids) and the recurrence
+        fields (recurring_task, repeat_interval, repeat_unit, repeat_type, repeat_until)
+        that exist on this Odoo instance.
         """
         require_tool_access("search_tasks", instance)
         domain: list = []
@@ -961,7 +1051,8 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         api = target(instance, company)
         try:
             metadata = await api.fields_get("project.task", ["type", "selection"])
-            available = _available_estimation_fields(metadata) + _available_subtask_fields(metadata)
+            available = (_available_estimation_fields(metadata) + _available_subtask_fields(metadata)
+                         + _available_task_optional_fields(metadata))
             rows = await api.search_read(
                 "project.task", domain, _task_read_fields(include_description, available), _limit(limit),
                 context={"active_test": not include_archived},
@@ -977,14 +1068,17 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 
         Returns the always-present task fields (including priority and parent_id, the
         parent task) plus the estimation hours (allocated, effective, remaining) and the
-        subtask fields (child_ids, subtask_count) that exist on this Odoo instance,
+        subtask fields (child_ids, subtask_count) that exist on this Odoo instance, plus the
+        task dependencies (depend_on_ids) and the recurrence fields (recurring_task,
+        repeat_interval, repeat_unit, repeat_type, repeat_until) that exist on this instance,
         together with a priority_label carrying the Odoo label for the task's priority.
         """
         require_tool_access("get_task", instance)
         api = target(instance, company)
         try:
             metadata = await api.fields_get("project.task", ["type", "selection"])
-            available = _available_estimation_fields(metadata) + _available_subtask_fields(metadata)
+            available = (_available_estimation_fields(metadata) + _available_subtask_fields(metadata)
+                         + _available_task_optional_fields(metadata))
             task = await api.read("project.task", _positive_id(task_id, "task_id"),
                                   _task_read_fields(True, available),
                                   context={"active_test": False})
@@ -1825,10 +1919,20 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                           user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
                           allocated_hours: float | None = None,
                           priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None,
-                          parent_id: int | None = None) -> dict[str, int]:
-        """Create a task with optional assignees, description, deadline, hours, priority and parent.
+                          parent_id: int | None = None,
+                          depend_on_ids: list[int] | None = None,
+                          recurring_task: Annotated[bool | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_interval: Annotated[int | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_unit: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_type: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_until: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None) -> dict[str, int]:
+        """Create a task with optional assignees, description, deadline, hours, priority, parent, dependencies and recurrence.
 
         parent_id is the ID of an existing task; the new task is created as its subtask.
+        depend_on_ids is a list of task IDs that must be completed first; dependencies are
+        set with Odoo's many2many command protocol [[6, 0, ids]] (the complete dependency
+        list). The recurrence fields (recurring_task, repeat_interval, repeat_unit,
+        repeat_type, repeat_until) make the task repeat on a schedule.
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
@@ -1842,6 +1946,11 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             priority = _task_priority(priority)
         if allocated_hours is not None:
             allocated_hours = _positive_number(allocated_hours, "allocated_hours", allow_zero=True)
+        if repeat_interval is not None:
+            repeat_interval = _task_recurrence_interval(repeat_interval)
+        if repeat_until is not None:
+            repeat_until = _validate_date(repeat_until, "repeat_until")
+        depend_on_ids = [_positive_id(dep_id, "depend_on_ids") for dep_id in (depend_on_ids or [])]
         values: dict[str, Any] = {"name": name.strip(), "project_id": _positive_id(project_id, "project_id")}
         if parent_id is not None:
             values["parent_id"] = _positive_id(parent_id, "parent_id")
@@ -1851,10 +1960,22 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["date_deadline"] = date_deadline
         if user_ids is not None:
             values["user_ids"] = [[6, 0, [_positive_id(user_id, "user_id") for user_id in user_ids]]]
+        if depend_on_ids:
+            values["depend_on_ids"] = [[6, 0, depend_on_ids]]
         if allocated_hours is not None:
             values["allocated_hours"] = allocated_hours
         if priority is not None:
             values["priority"] = priority
+        if recurring_task is not None:
+            values["recurring_task"] = recurring_task
+        if repeat_interval is not None:
+            values["repeat_interval"] = repeat_interval
+        if repeat_unit is not None:
+            values["repeat_unit"] = repeat_unit
+        if repeat_type is not None:
+            values["repeat_type"] = repeat_type
+        if repeat_until is not None:
+            values["repeat_until"] = repeat_until
         api = target(instance, company)
         try:
             await _check_task_write_fields(api, values)
@@ -1869,12 +1990,21 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                           user_ids: list[int] | None = None, company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None,
                           allocated_hours: float | None = None,
                           priority: Annotated[str | int | None, Field(description=TASK_PRIORITY_DESCRIPTION)] = None,
-                          parent_id: int | None = None, clear_parent: bool = False) -> dict[str, bool]:
+                          parent_id: int | None = None, clear_parent: bool = False,
+                          depend_on_ids: list[int] | None = None,
+                          recurring_task: Annotated[bool | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_interval: Annotated[int | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_unit: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_type: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None,
+                          repeat_until: Annotated[str | None, Field(description=RECURRENCE_DESCRIPTION)] = None) -> dict[str, bool]:
         """Update only the supplied task fields.
 
         parent_id makes the task a subtask of that task (it cannot be the task itself);
         clear_parent=True removes the parent so it becomes a top-level task. Use one or
-        the other, not both.
+        the other, not both. depend_on_ids sets the complete dependency list with Odoo's
+        many2many command protocol [[6, 0, ids]] (supplying the list adds or removes
+        dependencies to match it). The recurrence fields (recurring_task, repeat_interval,
+        repeat_unit, repeat_type, repeat_until) schedule task repetition.
 
         allocated_hours is a non-negative number of hours (decimals allowed) written to
         project.task.allocated_hours. priority is a selection key checked against the
@@ -1893,6 +2023,10 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             priority = _task_priority(priority)
         if allocated_hours is not None:
             allocated_hours = _positive_number(allocated_hours, "allocated_hours", allow_zero=True)
+        if repeat_interval is not None:
+            repeat_interval = _task_recurrence_interval(repeat_interval)
+        if repeat_until is not None:
+            repeat_until = _validate_date(repeat_until, "repeat_until")
         values: dict[str, Any] = {}
         if name is not None:
             if not name.strip():
@@ -1906,6 +2040,9 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["project_id"] = _positive_id(project_id, "project_id")
         if user_ids is not None:
             values["user_ids"] = [[6, 0, [_positive_id(user_id, "user_id") for user_id in user_ids]]]
+        if depend_on_ids is not None:
+            depend_on_ids = [_positive_id(dep_id, "depend_on_ids") for dep_id in depend_on_ids]
+            values["depend_on_ids"] = [[6, 0, depend_on_ids]]
         if allocated_hours is not None:
             values["allocated_hours"] = allocated_hours
         if priority is not None:
@@ -1914,6 +2051,16 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             values["parent_id"] = parent_id
         if clear_parent:
             values["parent_id"] = False
+        if recurring_task is not None:
+            values["recurring_task"] = recurring_task
+        if repeat_interval is not None:
+            values["repeat_interval"] = repeat_interval
+        if repeat_unit is not None:
+            values["repeat_unit"] = repeat_unit
+        if repeat_type is not None:
+            values["repeat_type"] = repeat_type
+        if repeat_until is not None:
+            values["repeat_until"] = repeat_until
         if not values:
             raise ValueError("Provide at least one field to update")
         api = target(instance, company)

@@ -302,3 +302,136 @@ async def test_priority_label_cached_across_calls(tools):
     assert _PRIORITY_LABELS_CACHE["demo"] == {
         "0": "Low priority", "1": "Medium priority", "2": "High priority", "3": "Urgent",
     }
+
+
+# --- Task dependencies and recurrence (task #263) ---
+# project.task recurrence selection metadata (planning/task_recurrence).
+REPEAT_UNIT_SELECTION = {"type": "selection", "selection": [
+    ["day", "Days"], ["week", "Weeks"], ["month", "Months"], ["year", "Years"]]}
+REPEAT_TYPE_SELECTION = {"type": "selection", "selection": [
+    ["forever", "Forever"], ["until", "Until"]]}
+# metadata for a task instance that supports dependencies and recurrence.
+TASK_DEPENDENCY_AND_RECURRENCE = {
+    "id": {"type": "integer"}, "name": {"type": "char"},
+    "allocated_hours": {"type": "float"}, "effective_hours": {"type": "float"},
+    "remaining_hours": {"type": "float"}, "priority": PRIORITY_19,
+    "depend_on_ids": {"type": "many2many"},
+    "recurring_task": {"type": "boolean"}, "repeat_interval": {"type": "integer"},
+    "repeat_unit": REPEAT_UNIT_SELECTION, "repeat_type": REPEAT_TYPE_SELECTION,
+    "repeat_until": {"type": "date"},
+}
+
+
+@pytest.mark.asyncio
+async def test_create_task_writes_dependencies_and_recurrence(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    result = await tools["create_task"](
+        instance="demo", name="Recurring", project_id=5, depend_on_ids=[10, 11], recurring_task=True,
+        repeat_interval=1, repeat_unit="month", repeat_type="forever", ctx=None)
+    assert result == {"task_id": 200}
+    values = latest()._created_values
+    # depend_on_ids uses Odoo's many2many command protocol [[6, 0, ids]].
+    assert values["depend_on_ids"] == [[6, 0, [10, 11]]]
+    assert values["recurring_task"] is True
+    assert values["repeat_interval"] == 1
+    assert values["repeat_unit"] == "month"
+    assert values["repeat_type"] == "forever"
+
+
+@pytest.mark.asyncio
+async def test_update_task_sets_and_clears_dependencies(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    await tools["update_task"](instance="demo", task_id=78, depend_on_ids=[10, 11], ctx=None)
+    assert WRITES[-1] == (78, {"depend_on_ids": [[6, 0, [10, 11]]]})
+    # An empty list clears all dependencies.
+    await tools["update_task"](instance="demo", task_id=78, depend_on_ids=[], ctx=None)
+    assert WRITES[-1] == (78, {"depend_on_ids": [[6, 0, []]]})
+
+
+@pytest.mark.asyncio
+async def test_update_task_accepts_forever_and_until_types(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    await tools["update_task"](
+        instance="demo", task_id=78, recurring_task=True, repeat_interval=2, repeat_unit="week",
+        repeat_type="forever", ctx=None)
+    assert WRITES[-1] == (78, {"recurring_task": True, "repeat_interval": 2,
+                               "repeat_unit": "week", "repeat_type": "forever"})
+    await tools["update_task"](instance="demo", task_id=78, repeat_type="until",
+                               repeat_until="2026-12-31", ctx=None)
+    assert WRITES[-1] == (78, {"repeat_type": "until", "repeat_until": "2026-12-31"})
+
+
+@pytest.mark.asyncio
+async def test_update_task_rejects_unknown_repeat_unit(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    with pytest.raises(ValueError, match="repeat_unit") as exc:
+        await tools["update_task"](instance="demo", task_id=78, repeat_unit="fortnight", ctx=None)
+    message = str(exc.value)
+    assert "not offered" in message and "Nothing was written" in message
+    assert WRITES == []
+
+
+@pytest.mark.asyncio
+async def test_update_task_rejects_bad_recurrence_inputs(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    for bad_interval in (0, -1, 1.5, "monthly", True):
+        with pytest.raises(ValueError, match="repeat_interval must be a positive integer"):
+            await tools["update_task"](instance="demo", task_id=78, repeat_interval=bad_interval, ctx=None)
+    for bad_date in ("2026-13-01", "not-a-date", 12345):
+        with pytest.raises(ValueError, match="repeat_until must use YYYY-MM-DD"):
+            await tools["update_task"](instance="demo", task_id=78, repeat_until=bad_date, ctx=None)
+    assert WRITES == []
+
+
+@pytest.mark.asyncio
+async def test_get_task_returns_dependency_and_recurrence_fields(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    await tools["update_task"](
+        instance="demo", task_id=78, depend_on_ids=[10], recurring_task=True, repeat_interval=1,
+        repeat_unit="month", repeat_type="until", repeat_until="2026-01-01", ctx=None)
+    task = await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    assert task["depend_on_ids"] == [[6, 0, [10]]]
+    assert task["recurring_task"] is True
+    assert task["repeat_interval"] == 1
+    assert task["repeat_unit"] == "month"
+    assert task["repeat_type"] == "until"
+    assert task["repeat_until"] == "2026-01-01"
+
+
+@pytest.mark.asyncio
+async def test_get_task_skips_missing_recurrence_fields(tools):
+    # A task instance without the dependency/recurrence modules returns none of them.
+    FakeOdoo.fields_metadata = {"id": {"type": "integer"}, "name": {"type": "char"},
+                                "priority": PRIORITY_19}
+    task = await tools["get_task"](instance="demo", task_id=78, ctx=None)
+    for field in ("depend_on_ids", "recurring_task", "repeat_interval", "repeat_unit",
+                  "repeat_type", "repeat_until"):
+        assert field not in task
+    await tools["search_tasks"](instance="demo", ctx=None)
+    assert "depend_on_ids" not in latest()._last_fields
+
+
+@pytest.mark.asyncio
+async def test_create_task_rejects_missing_depend_on_ids_field(tools):
+    FakeOdoo.fields_metadata = {"id": {"type": "integer"}, "name": {"type": "char"},
+                                "priority": PRIORITY_18}
+    with pytest.raises(ValueError, match="depend_on_ids"):
+        await tools["create_task"](instance="demo", name="X", project_id=5, depend_on_ids=[10], ctx=None)
+    assert not hasattr(latest(), "_created_values")
+
+
+@pytest.mark.asyncio
+async def test_update_task_rejects_missing_recurrence_field(tools):
+    # The instance has depend_on_ids but not the recurrence module.
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, depend_on_ids={"type": "many2many"})
+    with pytest.raises(ValueError, match="repeat_unit"):
+        await tools["update_task"](instance="demo", task_id=78, repeat_unit="month", ctx=None)
+    assert WRITES == []
+
+
+@pytest.mark.asyncio
+async def test_update_task_rejects_negative_dependency_id(tools):
+    FakeOdoo.fields_metadata = dict(FakeOdoo.fields_metadata, **TASK_DEPENDENCY_AND_RECURRENCE)
+    with pytest.raises(ValueError, match="depend_on_ids must be a positive integer"):
+        await tools["update_task"](instance="demo", task_id=78, depend_on_ids=[0, -1], ctx=None)
+    assert WRITES == []

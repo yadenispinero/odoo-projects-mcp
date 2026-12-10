@@ -63,6 +63,7 @@ ASSET_META = {
     "sam_usage_uom": {"type": "char"},
     "sam_usage_unit_cost": {"type": "monetary"},
     "sam_notice_period_days": {"type": "integer"},
+    "sam_auto_renew": {"type": "boolean", "string": "Auto-Renewal"},
     "sam_cycle_cost": {"type": "monetary", "readonly": True},
     "sam_cancellation_deadline": {"type": "date", "readonly": True},
     "sam_currency_id": {"type": "many2one", "relation": "res.currency", "readonly": True},
@@ -487,7 +488,7 @@ async def test_viewer_cannot_write_assets(odoo):
 
 
 def test_asset_field_allowlist_matches_task():
-    assert len(ASSET_FIELDS) == 52 and "is_software_asset" not in ASSET_FIELDS
+    assert len(ASSET_FIELDS) == 53 and "is_software_asset" not in ASSET_FIELDS
 
 
 @pytest.mark.asyncio
@@ -742,6 +743,22 @@ async def test_create_asset_with_recurring_cost(odoo):
         "sam_billing_cycle": "monthly", "sam_purchased_seats": 12, "sam_seat_unit_cost": 6.5,
         "sam_notice_period_days": 30, "sam_expiry_date": "2027-03-31", "is_software_asset": True,
     }
+
+
+@pytest.mark.asyncio
+async def test_auto_renew_is_writable_and_dropped_where_absent(odoo, monkeypatch):
+    assert "sam_auto_renew" in ASSET_FIELDS
+    await call("update_information_asset", asset_id=1, values={"sam_auto_renew": False})
+    assert writes()[-1][3] == {"sam_auto_renew": False}
+    with pytest.raises(AssetToolError) as error:
+        await call("update_information_asset", asset_id=1, values={"sam_auto_renew": "no"})
+    assert error.value.code == "invalid_value"
+    # Databases with an older xopgi_sam lack the field: not read, and writing it is an error.
+    monkeypatch.delitem(ASSET_META, "sam_auto_renew")
+    result = await call("get_information_asset", role="asset_viewer", asset_id=1)
+    assert "sam_auto_renew" not in result
+    with pytest.raises(AssetToolError, match="field_unavailable"):
+        await call("update_information_asset", asset_id=1, values={"sam_auto_renew": True})
 
 
 @pytest.mark.asyncio

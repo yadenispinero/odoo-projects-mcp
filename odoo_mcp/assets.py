@@ -69,6 +69,8 @@ ASSET_FIELDS: tuple[str, ...] = (
     "sam_recurring", "sam_license_model", "sam_billing_cycle", "sam_flat_cost",
     "sam_purchased_seats", "sam_seat_unit_cost", "sam_estimated_usage_qty", "sam_usage_uom",
     "sam_usage_unit_cost", "sam_notice_period_days",
+    # automatic renewal (xopgi_sam #52): unticked, the forecast stops at sam_expiry_date
+    "sam_auto_renew",
     # owner set through the assigned employee (hr_maintenance; present only when the
     # module is installed, so effective_asset_fields drops them when they are absent)
     "equipment_assign_to", "employee_id", "department_id",
@@ -422,7 +424,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         Also returns the read-only recurring-cost results when the database has them:
         sam_cycle_cost (cost per billing cycle from the license model, 0 without sam_recurring),
         sam_cancellation_deadline (sam_expiry_date minus sam_notice_period_days, only with
-        sam_recurring) and sam_currency_id (the company currency of the amounts)."""
+        sam_recurring and sam_auto_renew) and sam_currency_id (the company currency of the amounts)."""
         require_tool_access("get_information_asset", instance)
         asset_id = _positive_id(asset_id, "asset_id")
         api = target(instance, company)
@@ -574,7 +576,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         implementation_type_id, sam_ai_risk_category, sam_ai_role, and the recurring cost fields
         sam_recurring, sam_license_model, sam_billing_cycle, sam_flat_cost, sam_purchased_seats,
         sam_seat_unit_cost, sam_estimated_usage_qty, sam_usage_uom, sam_usage_unit_cost,
-        sam_notice_period_days. In databases with hr_maintenance also equipment_assign_to,
+        sam_notice_period_days and sam_auto_renew. In databases with hr_maintenance also equipment_assign_to,
         employee_id and department_id. Unknown fields are an error (sam_cycle_cost,
         sam_cancellation_deadline and sam_currency_id are computed and read-only).
         Selections take the technical value (see list_information_asset_options); relations take
@@ -602,7 +604,11 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         forecast is generated only with sam_recurring, a sam_billing_cycle, sam_expiry_date on or
         after today, a cost per cycle above 0, and sam_lifecycle_state other than retired (and an
         active asset). sam_expiry_date sets the billing day: payments fall on that date plus or
-        minus whole billing cycles. Returns asset_id, sam_asset_code and sam_next_review_date."""
+        minus whole billing cycles. sam_auto_renew (default true) says whether the contract renews
+        at its end: true, there is a payment on sam_expiry_date and the forecast goes on after it;
+        false, the contract ends on sam_expiry_date, the forecast stops there (only payments before
+        that date, the last one a cycle earlier) and there is no cancellation deadline. Returns
+        asset_id, sam_asset_code and sam_next_review_date."""
         require_tool_access("create_information_asset", instance)
         if not isinstance(values, dict) or not isinstance(values.get("name"), str) or not values["name"].strip():
             raise AssetToolError("invalid_value", "values.name is required")
@@ -648,12 +654,15 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
 
         The recurring cost fields of create are accepted too (sam_recurring, sam_license_model,
         sam_billing_cycle, sam_flat_cost, sam_purchased_seats, sam_seat_unit_cost,
-        sam_estimated_usage_qty, sam_usage_uom, sam_usage_unit_cost, sam_notice_period_days); on
+        sam_estimated_usage_qty, sam_usage_uom, sam_usage_unit_cost, sam_notice_period_days,
+        sam_auto_renew); on
         save the module empties the fields of the license models the asset does not use, so
         changing sam_license_model drops the amounts of the previous model. The forecast is
         generated only with sam_recurring, a sam_billing_cycle, sam_expiry_date on or after today,
         a cost per cycle above 0 and sam_lifecycle_state other than retired; sam_expiry_date sets
-        the billing day (payments fall on it plus or minus whole cycles). sam_cycle_cost,
+        the billing day (payments fall on it plus or minus whole cycles). With sam_auto_renew false
+        the contract ends on sam_expiry_date: the forecast stops at that date (nothing on it or
+        after it) and sam_cancellation_deadline is empty. sam_cycle_cost,
         sam_cancellation_deadline and sam_currency_id are read-only (see get_information_asset).
         """
         require_tool_access("update_information_asset", instance)

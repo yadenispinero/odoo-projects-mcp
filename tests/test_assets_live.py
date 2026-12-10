@@ -270,3 +270,81 @@ async def test_maintenance_request_lifecycle(api_type, secret):
         await call("archive_information_asset", asset_id=asset_id)
     finally:
         current_mcp_user.reset(token)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("api_type, secret", TRANSPORTS)
+async def test_asset_recurring_cost(api_type, secret):
+    """Recurring cost fields (xopgi_sam 3.5): Odoo computes sam_cycle_cost and
+    sam_cancellation_deadline, and empties the fields of unused license models."""
+    tools = _tools(api_type, secret)
+    user = MCPUser("tester", "digest", frozenset({"asset_editor", "asset_archiver"}), frozenset({"assets"}))
+    token = current_mcp_user.set(user)
+    suffix = uuid.uuid4().hex[:8].upper()
+
+    async def call(tool, /, **kwargs):
+        return await tools[tool](instance="assets", ctx=None, **kwargs)
+
+    try:
+        options = await call("list_information_asset_options")
+        if "sam_license_model" not in options["asset_fields"]:
+            pytest.skip("xopgi_sam without the recurring cost fields")
+        assert [v["value"] for v in options["asset_fields"]["sam_license_model"]["values"]] == [
+            "flat", "per_seat", "usage"]
+        assert [v["value"] for v in options["asset_fields"]["sam_billing_cycle"]["values"]] == [
+            "monthly", "quarterly", "semiannual", "annual"]
+        category_id = (await call("create_information_asset_category", values={
+            "name": f"MCP cost cat {suffix}",
+            "sam_asset_type": options["category_fields"]["sam_asset_type"]["values"][0]["value"],
+        }))["category_id"]
+
+        flat_id = (await call("create_information_asset", values={
+            "name": f"MCP flat monthly {suffix}", "category_id": category_id,
+            "effective_date": "2026-01-01", "sam_expiry_date": "2027-06-30",
+            "sam_recurring": True, "sam_license_model": "flat", "sam_billing_cycle": "monthly",
+            "sam_flat_cost": 49.9, "sam_notice_period_days": 30,
+        }))["asset_id"]
+        flat = await call("get_information_asset", asset_id=flat_id)
+        assert flat["sam_recurring"] is True and flat["sam_billing_cycle"] == "monthly"
+        assert flat["sam_cycle_cost"] == pytest.approx(49.9)
+        assert flat["sam_cancellation_deadline"] == "2027-05-31"
+        assert flat["sam_currency_id"] and isinstance(flat["sam_currency_id"], list)
+
+        seat_id = (await call("create_information_asset", values={
+            "name": f"MCP per seat {suffix}", "category_id": category_id,
+            "effective_date": "2026-01-01", "sam_expiry_date": "2027-03-15",
+            "sam_recurring": True, "sam_license_model": "per_seat", "sam_billing_cycle": "annual",
+            "sam_purchased_seats": 12, "sam_seat_unit_cost": 7.5, "sam_notice_period_days": 45,
+            # a flat fee of another model is emptied by the module on save
+            "sam_flat_cost": 99.0,
+        }))["asset_id"]
+        seat = await call("get_information_asset", asset_id=seat_id)
+        assert seat["sam_cycle_cost"] == pytest.approx(90.0)
+        assert seat["sam_cancellation_deadline"] == "2027-01-29"
+        assert seat["sam_flat_cost"] == 0
+
+        # Switching to usage empties the seat fields; null clears a monetary field.
+        await call("update_information_asset", asset_id=seat_id, values={
+            "sam_license_model": "usage", "sam_estimated_usage_qty": 200.0, "sam_usage_uom": "GB",
+            "sam_usage_unit_cost": 0.25, "sam_notice_period_days": 0,
+        })
+        usage = await call("get_information_asset", asset_id=seat_id)
+        assert usage["sam_cycle_cost"] == pytest.approx(50.0)
+        assert usage["sam_purchased_seats"] == 0 and usage["sam_seat_unit_cost"] == 0
+        assert usage["sam_cancellation_deadline"] == "2027-03-15"
+        await call("update_information_asset", asset_id=seat_id, values={"sam_usage_unit_cost": None})
+        assert (await call("get_information_asset", asset_id=seat_id))["sam_cycle_cost"] == 0
+
+        # Unticking the recurring cost leaves no cycle cost and no deadline.
+        await call("update_information_asset", asset_id=flat_id, values={"sam_recurring": False})
+        unticked = await call("get_information_asset", asset_id=flat_id)
+        assert unticked["sam_cycle_cost"] == 0 and unticked["sam_cancellation_deadline"] is False
+
+        with pytest.raises(AssetToolError, match="unknown_field"):
+            await call("update_information_asset", asset_id=flat_id, values={"sam_cycle_cost": 1})
+        with pytest.raises(AssetToolError, match="invalid_value"):
+            await call("update_information_asset", asset_id=flat_id, values={"sam_flat_cost": -1})
+        for record_id in (flat_id, seat_id):
+            await call("archive_information_asset", asset_id=record_id)
+    finally:
+        current_mcp_user.reset(token)

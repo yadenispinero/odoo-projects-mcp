@@ -64,9 +64,19 @@ ASSET_FIELDS: tuple[str, ...] = (
     "cost", "partner_ref", "model", "serial_no",
     "maintenance_team_id", "technology_type_id", "implementation_type_id",
     "sam_ai_risk_category", "sam_ai_role",
+    # recurring cost of the contract (xopgi_sam 3.5; on save the module empties the
+    # fields of the license models the asset does not use)
+    "sam_recurring", "sam_license_model", "sam_billing_cycle", "sam_flat_cost",
+    "sam_purchased_seats", "sam_seat_unit_cost", "sam_estimated_usage_qty", "sam_usage_uom",
+    "sam_usage_unit_cost", "sam_notice_period_days",
     # owner set through the assigned employee (hr_maintenance; present only when the
     # module is installed, so effective_asset_fields drops them when they are absent)
     "equipment_assign_to", "employee_id", "department_id",
+)
+# Computed or related fields returned by get_information_asset but never written:
+# they are not in ASSET_FIELDS, so convert_values rejects them as unknown_field.
+ASSET_READONLY_FIELDS: tuple[str, ...] = (
+    "sam_cycle_cost", "sam_cancellation_deadline", "sam_currency_id",
 )
 # owner_user_id is computed from the assigned employee by hr_maintenance and cannot
 # be written directly; this message points the caller to the employee mechanism.
@@ -229,7 +239,7 @@ def convert_values(values: Any, allowed: tuple[str, ...], metadata: dict[str, An
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise AssetToolError("invalid_value", f"{field} must be a non-negative integer")
             converted[field] = value
-        elif kind == "float":
+        elif kind in {"float", "monetary"}:
             if value is None:
                 converted[field] = False
             elif isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
@@ -287,6 +297,13 @@ def effective_asset_fields(metadata: dict[str, Any]) -> list[str]:
     """
     present = set(metadata)
     return [field for field in ASSET_FIELDS if field in present]
+
+
+def effective_asset_read_fields(metadata: dict[str, Any]) -> list[str]:
+    """Writable plus read-only asset fields that exist in this database (for reads)."""
+    present = set(metadata)
+    return [*effective_asset_fields(metadata),
+            *(field for field in ASSET_READONLY_FIELDS if field in present)]
 
 
 def _and(conditions: list) -> list:
@@ -400,7 +417,12 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
     async def get_information_asset(instance: str, asset_id: int, ctx: Context,
                                     company: CompanyArg = None) -> dict[str, Any]:
         """Read one information asset: every allowed field plus id and active. Relations come
-        back as [id, name]; many2many fields as lists of IDs."""
+        back as [id, name]; many2many fields as lists of IDs.
+
+        Also returns the read-only recurring-cost results when the database has them:
+        sam_cycle_cost (cost per billing cycle from the license model, 0 without sam_recurring),
+        sam_cancellation_deadline (sam_expiry_date minus sam_notice_period_days, only with
+        sam_recurring) and sam_currency_id (the company currency of the amounts)."""
         require_tool_access("get_information_asset", instance)
         asset_id = _positive_id(asset_id, "asset_id")
         api = target(instance, company)
@@ -408,7 +430,7 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
             await require_asset(api, asset_id)
             metadata = await asset_metadata(api)
             return await api.read(ASSET_MODEL, asset_id,
-                                  ["id", "active", *effective_asset_fields(metadata)],
+                                  ["id", "active", *effective_asset_read_fields(metadata)],
                                   context=dict(ASSET_CONTEXT, active_test=False))
         finally:
             await api.close()
@@ -549,8 +571,12 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         sam_personal_data_category_ids, sam_legal_basis, sam_data_location, sam_retention_period,
         sam_expiry_action, sam_expiry_date, warranty_date, effective_date, assign_date, scrap_date,
         cost, partner_ref, model, serial_no, maintenance_team_id, technology_type_id,
-        implementation_type_id, sam_ai_risk_category, sam_ai_role. In databases with hr_maintenance
-        also equipment_assign_to, employee_id and department_id. Unknown fields are an error.
+        implementation_type_id, sam_ai_risk_category, sam_ai_role, and the recurring cost fields
+        sam_recurring, sam_license_model, sam_billing_cycle, sam_flat_cost, sam_purchased_seats,
+        sam_seat_unit_cost, sam_estimated_usage_qty, sam_usage_uom, sam_usage_unit_cost,
+        sam_notice_period_days. In databases with hr_maintenance also equipment_assign_to,
+        employee_id and department_id. Unknown fields are an error (sam_cycle_cost,
+        sam_cancellation_deadline and sam_currency_id are computed and read-only).
         Selections take the technical value (see list_information_asset_options); relations take
         IDs; many2many a list of IDs; dates YYYY-MM-DD. category_id must be an information asset
         category; user fields internal users.
@@ -565,7 +591,18 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         sam_processor_id defaults to partner_id. sam_next_review_date: a sent value is kept; if
         omitted, Odoo computes sam_last_review_date + the category's review interval (empty without
         a last review date). Never put credentials in sam_credentials_location: only where they are
-        kept. Returns asset_id, sam_asset_code and sam_next_review_date."""
+        kept.
+
+        Recurring cost: amounts (sam_flat_cost, sam_seat_unit_cost, sam_usage_unit_cost) are in the
+        company currency and non-negative; sam_purchased_seats and sam_notice_period_days are
+        non-negative integers. sam_license_model chooses which amount fields count (flat:
+        sam_flat_cost; per_seat: sam_purchased_seats x sam_seat_unit_cost; usage:
+        sam_estimated_usage_qty x sam_usage_unit_cost, with sam_usage_uom); on save the module
+        empties the fields of the license models the asset does not use. The 24-month payment
+        forecast is generated only with sam_recurring, a sam_billing_cycle, sam_expiry_date on or
+        after today, a cost per cycle above 0, and sam_lifecycle_state other than retired (and an
+        active asset). sam_expiry_date sets the billing day: payments fall on that date plus or
+        minus whole billing cycles. Returns asset_id, sam_asset_code and sam_next_review_date."""
         require_tool_access("create_information_asset", instance)
         if not isinstance(values, dict) or not isinstance(values.get("name"), str) or not values["name"].strip():
             raise AssetToolError("invalid_value", "values.name is required")
@@ -608,6 +645,16 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         in the chatter) when the module gives it tracking. owner_user_id is read-only where
         hr_maintenance is installed: set the owner with equipment_assign_to="employee" and
         employee_id instead (find an employee with search_information_asset_employees).
+
+        The recurring cost fields of create are accepted too (sam_recurring, sam_license_model,
+        sam_billing_cycle, sam_flat_cost, sam_purchased_seats, sam_seat_unit_cost,
+        sam_estimated_usage_qty, sam_usage_uom, sam_usage_unit_cost, sam_notice_period_days); on
+        save the module empties the fields of the license models the asset does not use, so
+        changing sam_license_model drops the amounts of the previous model. The forecast is
+        generated only with sam_recurring, a sam_billing_cycle, sam_expiry_date on or after today,
+        a cost per cycle above 0 and sam_lifecycle_state other than retired; sam_expiry_date sets
+        the billing day (payments fall on it plus or minus whole cycles). sam_cycle_cost,
+        sam_cancellation_deadline and sam_currency_id are read-only (see get_information_asset).
         """
         require_tool_access("update_information_asset", instance)
         asset_id = _positive_id(asset_id, "asset_id")

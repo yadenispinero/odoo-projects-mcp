@@ -1,6 +1,6 @@
 import pytest
 
-from odoo_mcp.assets import ASSET_FIELDS, AssetToolError
+from odoo_mcp.assets import ASSET_FIELDS, ASSET_READONLY_FIELDS, AssetToolError
 from odoo_mcp.auth import ROLE_TOOLS, MCPUser, current_mcp_user
 from odoo_mcp.config import OdooInstance
 from odoo_mcp.server import create_server
@@ -49,6 +49,23 @@ ASSET_META = {
     "implementation_type_id": {"type": "many2one", "relation": "xopgi.sam.implementation.type"},
     "sam_ai_risk_category": {"type": "selection", "selection": [["low", "Low"], ["high", "High"]]},
     "sam_ai_role": {"type": "selection", "selection": [["provider", "Provider"], ["consumer", "Consumer"]]},
+    # recurring cost of the contract (xopgi_sam 19.0, models/contract.py)
+    "sam_recurring": {"type": "boolean", "string": "Recurring Cost"},
+    "sam_license_model": {"type": "selection", "string": "License Model", "selection": [
+        ["flat", "Flat fee"], ["per_seat", "Per seat"], ["usage", "Usage-based"]]},
+    "sam_billing_cycle": {"type": "selection", "string": "Billing Cycle", "selection": [
+        ["monthly", "Monthly"], ["quarterly", "Quarterly"], ["semiannual", "Every 6 months"],
+        ["annual", "Annual"]]},
+    "sam_flat_cost": {"type": "monetary"},
+    "sam_purchased_seats": {"type": "integer"},
+    "sam_seat_unit_cost": {"type": "monetary"},
+    "sam_estimated_usage_qty": {"type": "float"},
+    "sam_usage_uom": {"type": "char"},
+    "sam_usage_unit_cost": {"type": "monetary"},
+    "sam_notice_period_days": {"type": "integer"},
+    "sam_cycle_cost": {"type": "monetary", "readonly": True},
+    "sam_cancellation_deadline": {"type": "date", "readonly": True},
+    "sam_currency_id": {"type": "many2one", "relation": "res.currency", "readonly": True},
     # hr_maintenance owner (present only when that module is installed)
     "equipment_assign_to": {"type": "selection",
                             "selection": [["user", "User"], ["employee", "Employee"], ["department", "Department"]]},
@@ -470,7 +487,7 @@ async def test_viewer_cannot_write_assets(odoo):
 
 
 def test_asset_field_allowlist_matches_task():
-    assert len(ASSET_FIELDS) == 42 and "is_software_asset" not in ASSET_FIELDS
+    assert len(ASSET_FIELDS) == 52 and "is_software_asset" not in ASSET_FIELDS
 
 
 @pytest.mark.asyncio
@@ -700,3 +717,106 @@ async def test_maintenance_roles_guard_tools(odoo):
                    request_id=1)
     with pytest.raises(AssetToolError, match="invalid_request"):
         await call("get_asset_maintenance_request", role="asset_viewer", request_id=1)
+
+
+RECURRING_FIELDS = ("sam_recurring", "sam_license_model", "sam_billing_cycle", "sam_flat_cost",
+                    "sam_purchased_seats", "sam_seat_unit_cost", "sam_estimated_usage_qty",
+                    "sam_usage_uom", "sam_usage_unit_cost", "sam_notice_period_days")
+
+
+def test_recurring_cost_fields_are_writable_and_results_read_only():
+    assert set(RECURRING_FIELDS) <= set(ASSET_FIELDS)
+    assert ASSET_READONLY_FIELDS == ("sam_cycle_cost", "sam_cancellation_deadline", "sam_currency_id")
+    assert not set(ASSET_READONLY_FIELDS) & set(ASSET_FIELDS)
+
+
+@pytest.mark.asyncio
+async def test_create_asset_with_recurring_cost(odoo):
+    await call("create_information_asset", values={
+        "name": "Mail suite", "sam_recurring": True, "sam_license_model": "per_seat",
+        "sam_billing_cycle": "monthly", "sam_purchased_seats": 12, "sam_seat_unit_cost": 6.5,
+        "sam_notice_period_days": 30, "sam_expiry_date": "2027-03-31",
+    })
+    assert writes()[0][2] == {
+        "name": "Mail suite", "sam_recurring": True, "sam_license_model": "per_seat",
+        "sam_billing_cycle": "monthly", "sam_purchased_seats": 12, "sam_seat_unit_cost": 6.5,
+        "sam_notice_period_days": 30, "sam_expiry_date": "2027-03-31", "is_software_asset": True,
+    }
+
+
+@pytest.mark.asyncio
+async def test_update_asset_usage_model_and_monetary_null_clears(odoo):
+    await call("update_information_asset", asset_id=1, values={
+        "sam_license_model": "usage", "sam_estimated_usage_qty": 250.5, "sam_usage_uom": "GB",
+        "sam_usage_unit_cost": 0.02, "sam_flat_cost": None, "sam_seat_unit_cost": 0,
+    })
+    assert writes()[-1][3] == {
+        "sam_license_model": "usage", "sam_estimated_usage_qty": 250.5, "sam_usage_uom": "GB",
+        "sam_usage_unit_cost": 0.02, "sam_flat_cost": False, "sam_seat_unit_cost": 0,
+    }
+
+
+@pytest.mark.parametrize("values, code", [
+    ({"sam_flat_cost": -1}, "invalid_value"),
+    ({"sam_flat_cost": "10"}, "invalid_value"),
+    ({"sam_seat_unit_cost": True}, "invalid_value"),
+    ({"sam_purchased_seats": 2.5}, "invalid_value"),
+    ({"sam_purchased_seats": -1}, "invalid_value"),
+    ({"sam_notice_period_days": None}, "invalid_value"),
+    ({"sam_estimated_usage_qty": -0.1}, "invalid_value"),
+    ({"sam_recurring": "yes"}, "invalid_value"),
+    ({"sam_license_model": "Per seat"}, "invalid_selection"),
+    ({"sam_billing_cycle": "weekly"}, "invalid_selection"),
+    ({"sam_cycle_cost": 100}, "unknown_field"),
+    ({"sam_cancellation_deadline": "2027-01-01"}, "unknown_field"),
+    ({"sam_currency_id": 1}, "unknown_field"),
+])
+@pytest.mark.asyncio
+async def test_recurring_cost_rejects_invalid_values(odoo, values, code):
+    with pytest.raises(AssetToolError) as error:
+        await call("update_information_asset", asset_id=1, values=values)
+    assert error.value.code == code
+    assert writes() == []
+
+
+@pytest.mark.asyncio
+async def test_monetary_none_is_false_not_overwritten(odoo):
+    from odoo_mcp.assets import convert_values
+    converted, _ = convert_values({"sam_flat_cost": None, "sam_usage_unit_cost": 3},
+                                  ASSET_FIELDS, ASSET_META)
+    assert converted == {"sam_flat_cost": False, "sam_usage_unit_cost": 3}
+
+
+@pytest.mark.asyncio
+async def test_get_asset_returns_read_only_recurring_results(odoo):
+    FakeOdoo.data["maintenance.equipment"][0].update(
+        sam_recurring=True, sam_cycle_cost=78.0, sam_cancellation_deadline="2027-03-01",
+        sam_currency_id=[1, "EUR"])
+    result = await call("get_information_asset", role="asset_viewer", asset_id=1)
+    assert result["sam_cycle_cost"] == 78.0
+    assert result["sam_cancellation_deadline"] == "2027-03-01"
+    assert result["sam_currency_id"] == [1, "EUR"]
+    assert result["sam_recurring"] is True
+
+
+@pytest.mark.asyncio
+async def test_recurring_fields_absent_from_database_are_dropped(odoo, monkeypatch):
+    for field in (*RECURRING_FIELDS, *ASSET_READONLY_FIELDS):
+        monkeypatch.delitem(ASSET_META, field)
+    result = await call("get_information_asset", role="asset_viewer", asset_id=1)
+    assert not set(result) & {*RECURRING_FIELDS, *ASSET_READONLY_FIELDS}
+    options = await call("list_information_asset_options", role="asset_viewer")
+    assert "sam_license_model" not in options["asset_fields"]
+    with pytest.raises(AssetToolError, match="field_unavailable"):
+        await call("update_information_asset", asset_id=1, values={"sam_recurring": True})
+
+
+@pytest.mark.asyncio
+async def test_options_include_license_model_and_billing_cycle(odoo):
+    res = await call("list_information_asset_options", role="asset_viewer")
+    assert res["asset_fields"]["sam_license_model"] == {
+        "label": "License Model", "values": [
+            {"value": "flat", "label": "Flat fee"}, {"value": "per_seat", "label": "Per seat"},
+            {"value": "usage", "label": "Usage-based"}]}
+    assert [v["value"] for v in res["asset_fields"]["sam_billing_cycle"]["values"]] == [
+        "monthly", "quarterly", "semiannual", "annual"]

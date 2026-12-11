@@ -249,7 +249,7 @@ cd /path/to/odoo-projects-mcp && docker compose up -d --build
 
 The prototype has been exercised against an Odoo 19 Community test instance. The authenticated Odoo operations, multi-instance isolation, remote identity, audit retention, and production deployment controls still need a repeatable verification plan before production use.
 
-The project plan and decisions are in [CLAUDE.md](CLAUDE.md). The next engineering priorities are repeatable authorization checks, security/audit controls, and automated CI checks.
+The project scope and decisions are in [CLAUDE.md](CLAUDE.md). The next engineering priorities are repeatable authorization checks, security/audit controls, and automated CI checks.
 
 ## License
 

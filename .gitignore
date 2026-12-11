@@ -13,3 +13,6 @@ __pycache__/
 .venv/
 *.egg-info/
 *.py[cod]
+/tests_private/
+/.pi/
+/docs_private/

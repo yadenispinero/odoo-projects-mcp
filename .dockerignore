@@ -12,3 +12,5 @@ mcp-state
 .vscode
 odoo-instances.json
 mcp-users.json
+tests_private
+docs_private

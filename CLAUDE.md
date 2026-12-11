@@ -6,6 +6,43 @@ Maintain a standalone MCP service that gives AI clients and workflow automation 
 
 This file tracks engineering scope and decisions. It is not a compliance statement.
 
+## Repository rules
+
+This repository is **public**. These rules apply to every contributor and AI agent, on every change.
+
+### Language
+
+- Write everything that goes into the repository or GitHub in English: code, comments, docstrings, tool descriptions, error messages, user interface text, documentation, tests, branch names, commit messages, pull requests, and issues.
+- This applies even when the conversation with the user is in another language. Reply to the user in their language.
+- Exception: test data may use another language when the test checks translations or non-ASCII text.
+
+### No company or personal data
+
+- Never put real company or personal data anywhere that gets published: files, tests, examples, screenshots, branch names, commit messages, pull requests, or issues.
+- This covers company, customer, and person names; email addresses and phone numbers; real domains, URLs, hostnames, and IP addresses; database, instance, and user names; local paths that contain a user name; record contents; and passwords, API keys, or tokens.
+- Use invented values instead: `example.com`, `Demo Company`, instance `demo`, `/path/to/odoo-projects-mcp`.
+- Allowed: public technical names the code needs, such as Odoo modules, models, and fields (including `xopgi_sam`), the repository's own GitHub URL, and Git authorship and license notices.
+- If existing content breaks this rule, tell the user. Removing it from the current files does not remove it from the Git history; never rewrite history without the user's explicit approval.
+
+### Public and private tests
+
+- `tests/` is published. Tests here use only invented data and must run without access to any real Odoo instance; live tests here must target a throwaway demo database and be skipped by default.
+- `tests_private/` is never published: it is excluded by `.gitignore` and `.dockerignore`. Tests that need a real site, database, user, or company go here. Never use `git add -f` on it.
+- If a test can work with invented data, put it in `tests/`. When in doubt, use `tests_private/`.
+- Keep credentials out of both folders; read them from environment variables.
+- `pytest` runs only `tests/`. Private tests may touch a real Odoo instance: run `pytest tests_private` only when the user asks.
+- Private tests have no copy on GitHub. Do not delete or overwrite them without asking.
+
+### Private documentation
+
+- `docs_private/` is never published: it is excluded by `.gitignore` and `.dockerignore`. Real deployment notes, local paths, and examples with real instance names go here. Never use `git add -f` on it.
+- Read `docs_private/deployment.md`, if present, before rebuilding or deploying the service.
+- Published documentation keeps a generic version with invented values. These files have no copy on GitHub: do not delete or overwrite them without asking.
+
+### Before every commit
+
+Review `git diff --cached` and the commit message against these rules. If anything breaks them, fix it or ask the user before committing.
+
 ## Product scope
 
 - Read and search Odoo projects, tasks, website pages, and blog posts.
@@ -64,14 +101,14 @@ This file tracks engineering scope and decisions. It is not a compliance stateme
 
 ## Portfolio preparation
 
-- Keep samples free of real domains, users, credentials, and company data.
+- Keep samples free of real data (see "Repository rules").
 - Publish architecture, data-flow, threat-model, and data-protection notes with deployment-specific limitations stated clearly.
 - Do not claim GDPR, AI Act, NIS2, or certification compliance based only on this code.
 - Include screenshots or a short demo using synthetic records after the access boundaries are improved.
 
 ## Next work sequence
 
-1. Review old Git history for local paths/test-host references before making the repository public; current working files are sanitized.
+1. Decide whether to clean real names and local paths from the Git history (the repository is already public; current files are sanitized).
 2. Add repeatable tests for instance lifecycle, credentials, and per-user scope updates.
 3. Design and implement privacy-safe audit events and retention configuration.
 4. Harden runtime, secret handling, and admin access; evaluate encrypted credential storage.

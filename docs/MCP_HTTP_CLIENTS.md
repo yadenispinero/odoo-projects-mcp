@@ -21,7 +21,7 @@ curl --fail-with-body --silent --show-error "$MCP_URL" \
     "method": "tools/call",
     "params": {
       "name": "search_pages",
-      "arguments": {"instance": "yfokus", "query": "news", "limit": 20}
+      "arguments": {"instance": "demo", "query": "news", "limit": 20}
     }
   }'
 ```
@@ -43,7 +43,7 @@ function searchPages() {
     method: 'tools/call',
     params: {
       name: 'search_pages',
-      arguments: {instance: 'yfokus', query: 'news', limit: 20}
+      arguments: {instance: 'demo', query: 'news', limit: 20}
     }
   };
   const response = UrlFetchApp.fetch(url, {

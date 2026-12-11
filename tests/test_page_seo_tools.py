@@ -35,7 +35,7 @@ class FakeOdoo:
                  page_website=None):
         self.instance = instance
         self.has_website = has_website
-        self.page_website = [1, "Consulting YFokus"] if has_website else page_website
+        self.page_website = [1, "Demo Website"] if has_website else page_website
         self.writes: list[dict] = []
         self.seo = {
             "en_US": {

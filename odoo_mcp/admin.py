@@ -10,18 +10,18 @@ from .odoo_api import OdooApiError, OdooJson2
 
 
 ROLE_GROUPS = [
-    {"module": "Proyectos", "roles": ["project_manager"]},
-    {"module": "Tareas", "roles": ["task_editor", "task_archiver"]},
-    {"module": "Soporte", "roles": ["support_ticket_editor", "helpdesk_config_editor"]},
+    {"module": "Projects", "roles": ["project_manager"]},
+    {"module": "Tasks", "roles": ["task_editor", "task_archiver"]},
+    {"module": "Support", "roles": ["support_ticket_editor", "helpdesk_config_editor"]},
     {"module": "CRM", "roles": ["crm_editor"]},
-    {"module": "Contactos", "roles": ["partner_viewer", "partner_editor"]},
-    {"module": "Plantillas de correo", "roles": ["mail_template_viewer", "mail_template_editor", "mail_template_translator"]},
-    {"module": "Compras y facturación", "roles": ["purchase_viewer", "purchase_manager", "purchase_approver", "vendor_bill_creator"]},
-    {"module": "Sitio web", "roles": ["website_editor", "publisher"]},
+    {"module": "Contacts", "roles": ["partner_viewer", "partner_editor"]},
+    {"module": "Email templates", "roles": ["mail_template_viewer", "mail_template_editor", "mail_template_translator"]},
+    {"module": "Purchasing and billing", "roles": ["purchase_viewer", "purchase_manager", "purchase_approver", "vendor_bill_creator"]},
+    {"module": "Website", "roles": ["website_editor", "publisher"]},
     {"module": "Blog", "roles": ["blog_editor", "blog_publisher", "blog_scheduler"]},
-    {"module": "Actividades", "roles": ["activity_editor"]},
-    {"module": "Activos de información", "roles": ["asset_viewer", "asset_editor", "asset_archiver", "asset_maintenance_editor", "asset_maintenance_archiver"]},
-    {"module": "Acceso general", "roles": ["viewer", "administrator"]},
+    {"module": "Activities", "roles": ["activity_editor"]},
+    {"module": "Information assets", "roles": ["asset_viewer", "asset_editor", "asset_archiver", "asset_maintenance_editor", "asset_maintenance_archiver"]},
+    {"module": "General access", "roles": ["viewer", "administrator"]},
 ]
 
 
@@ -123,7 +123,7 @@ ADMIN_PAGE = r"""<!doctype html>
       <div id="instance-layout">
         <div>
           <h3 id="instance-form-title">Add an instance</h3>
-          <label for="instance-name">Instance key</label><input id="instance-name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="old-merchise-15" title="Use 1 to 64 letters, numbers, hyphens, or underscores; no spaces." autocomplete="off" required>
+          <label for="instance-name">Instance key</label><input id="instance-name" type="text" maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="demo-15" title="Use 1 to 64 letters, numbers, hyphens, or underscores; no spaces." autocomplete="off" required>
           <p class="muted field-help">This key is used by MCP users to choose the connection. Use letters, numbers, hyphens, or underscores, with no spaces.</p>
           <label for="instance-url">Odoo base URL (HTTPS)</label><input id="instance-url" type="text" placeholder="https://odoo.example.com" autocomplete="url" required>
           <label for="instance-api-type">Connection mode</label><select id="instance-api-type"><option value="json2">JSON-2 (Odoo 19+)</option><option value="xmlrpc">XML-RPC (Odoo 15/18)</option></select>
@@ -164,28 +164,28 @@ ADMIN_PAGE = r"""<!doctype html>
   const login = document.querySelector('#login');
   const app = document.querySelector('#app');
   const labels = {
-    viewer: 'Consultar proyectos, tareas, tickets, canales de Discuss, oportunidades CRM y páginas',
-    crm_editor: 'Crear, editar, cambiar de etapa, archivar y restaurar oportunidades de CRM',
-    partner_viewer: 'Consultar contactos y empresas',
-    partner_editor: 'Consultar, crear, editar, archivar y reactivar contactos y empresas',
-    mail_template_viewer: 'Consultar plantillas de correo y modelos Odoo',
-    mail_template_editor: 'Consultar, crear, editar, archivar y reactivar plantillas de correo',
-    mail_template_translator: 'Consultar y actualizar nombre, asunto y contenido traducido de plantillas',
-    task_editor: 'Crear y actualizar tareas, cambiar etapas y estados',
-    task_archiver: 'Archivar y restaurar tareas',
-    support_ticket_editor: 'Editar asunto, descripción, prioridad, equipo, etapa y persona asignada; quitar asignación',
-    helpdesk_config_editor: 'Crear y editar etapas y equipos de Helpdesk',
-    purchase_viewer: 'Consultar órdenes de compra, proveedores, líneas e importes',
-    purchase_manager: 'Crear RFQ, editar órdenes en borrador y administrar sus líneas',
-    purchase_approver: 'Confirmar RFQ y convertirlas en órdenes de compra',
-    vendor_bill_creator: 'Crear borradores de factura de proveedor desde líneas facturables de una orden',
-    website_editor: 'Editar contenido de páginas',
-    publisher: 'Publicar y despublicar páginas',
-    blog_editor: 'Buscar, leer, crear y editar entradas del blog',
-    blog_publisher: 'Publicar y despublicar entradas del blog',
-    blog_scheduler: 'Programar entradas del blog para una fecha futura',
-    project_manager: 'Consultar, crear, actualizar, archivar y desarchivar proyectos; consultar etapas de tareas',
-    administrator: 'Todos los permisos disponibles en el MCP'
+    viewer: 'View projects, tasks, tickets, Discuss channels, CRM opportunities, and pages',
+    crm_editor: 'Create, edit, change the stage of, archive, and restore CRM opportunities',
+    partner_viewer: 'View contacts and companies',
+    partner_editor: 'View, create, edit, archive, and restore contacts and companies',
+    mail_template_viewer: 'View email templates and Odoo models',
+    mail_template_editor: 'View, create, edit, archive, and restore email templates',
+    mail_template_translator: 'View and update the translated name, subject, and content of templates',
+    task_editor: 'Create and update tasks, change stages and states',
+    task_archiver: 'Archive and restore tasks',
+    support_ticket_editor: 'Edit subject, description, priority, team, stage, and assignee; remove the assignee',
+    helpdesk_config_editor: 'Create and edit Helpdesk stages and teams',
+    purchase_viewer: 'View purchase orders, vendors, lines, and amounts',
+    purchase_manager: 'Create RFQs, edit draft orders, and manage their lines',
+    purchase_approver: 'Confirm RFQs and turn them into purchase orders',
+    vendor_bill_creator: 'Create draft vendor bills from the billable lines of an order',
+    website_editor: 'Edit page content',
+    publisher: 'Publish and unpublish pages',
+    blog_editor: 'Search, read, create, and edit blog posts',
+    blog_publisher: 'Publish and unpublish blog posts',
+    blog_scheduler: 'Schedule blog posts for a future date',
+    project_manager: 'View, create, update, archive, and restore projects; view task stages',
+    administrator: 'All permissions available in the MCP'
   };
   let roleGroups = [];
   let instanceNames = [];

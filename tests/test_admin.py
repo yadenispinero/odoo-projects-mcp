@@ -13,7 +13,7 @@ from odoo_mcp.odoo_api import OdooApiError
 def test_task_lifecycle_roles_are_exposed_in_admin_ui():
     roles = {role for group in ROLE_GROUPS for role in group["roles"]}
     assert {"task_editor", "task_archiver", "project_manager"} <= roles
-    assert "task_archiver: 'Archivar y restaurar tareas'" in ADMIN_PAGE
+    assert "task_archiver: 'Archive and restore tasks'" in ADMIN_PAGE
 
 
 @pytest.fixture

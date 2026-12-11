@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from typing import Any
 import xmlrpc.client
 
@@ -10,6 +11,46 @@ from .config import OdooInstance
 
 class OdooApiError(RuntimeError):
     """An Odoo API call failed without leaking authentication details."""
+
+
+class OdooAccessError(OdooApiError):
+    """The Odoo user of the connection lacks the permission for an operation."""
+
+
+# Odoo's XML-RPC fault codes for AccessError and AccessDenied.
+XMLRPC_ACCESS_DENIED = 3
+XMLRPC_ACCESS_ERROR = 4
+
+_DENIED_MODEL = re.compile(r"\(([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)\)")
+_ALLOWED_GROUP = re.compile(r"^\t- (.+)$", re.MULTILINE)
+
+
+def _access_error(instance: str, model: str, method: str, odoo_message: Any) -> OdooAccessError:
+    """Explain an Odoo AccessError.
+
+    Odoo's own message may name users and records, so only the model's technical name and
+    the groups that allow the operation are taken from it. Both are found by their format,
+    because the text is translated to the Odoo user's language.
+    """
+    text = odoo_message if isinstance(odoo_message, str) else ""
+    denied = _DENIED_MODEL.search(text)
+    on_model = f" on {denied.group(1)}" if denied and denied.group(1) != model else ""
+    groups = [group.strip() for group in _ALLOWED_GROUP.findall(text)]
+    if groups:
+        solution = (
+            "Ask an Odoo administrator to add that user to one of the groups that allow it: "
+            + "; ".join(groups) + "."
+        )
+    else:
+        solution = (
+            "Ask an Odoo administrator to check that user's groups, record rules, and allowed "
+            "companies."
+        )
+    return OdooAccessError(
+        f"ODOO_PERMISSION_DENIED: Odoo refused {model}.{method}{on_model} on instance {instance!r}. "
+        "The MCP role allows this tool, but the Odoo user of this connection does not have the "
+        f"required permission in Odoo. {solution} Changing MCP roles will not fix it."
+    )
 
 
 class OdooJson2:
@@ -133,6 +174,15 @@ class OdooJson2:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
+            if exc.response.status_code == 403:
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = None
+                if isinstance(error, dict) and error.get("name") == "odoo.exceptions.AccessError":
+                    raise _access_error(
+                        self.instance.name, model, method, error.get("message")
+                    ) from exc
             raise OdooApiError(f"Odoo rejected {model}.{method} (HTTP {exc.response.status_code})") from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise OdooApiError(f"Could not call Odoo method {model}.{method}") from exc
@@ -167,6 +217,14 @@ class OdooJson2:
             values, _ = xmlrpc.client.loads(response.content)
             return values[0] if values else None
         except xmlrpc.client.Fault as exc:
+            if exc.faultCode == XMLRPC_ACCESS_ERROR and method == "execute_kw":
+                raise _access_error(
+                    self.instance.name, params[3], params[4], exc.faultString
+                ) from exc
+            if exc.faultCode == XMLRPC_ACCESS_DENIED:
+                raise OdooApiError(
+                    f"Odoo rejected the login or API key of instance {self.instance.name!r}"
+                ) from exc
             raise OdooApiError("Odoo returned an XML-RPC fault") from exc
         except (httpx.HTTPError, xmlrpc.client.Error, ValueError) as exc:
             raise OdooApiError("Could not complete the Odoo XML-RPC request") from exc

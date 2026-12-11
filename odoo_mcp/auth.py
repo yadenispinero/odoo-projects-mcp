@@ -397,9 +397,16 @@ def require_tool_access(tool_name: str, instance: str | None = None) -> MCPUser:
         if user is None:
             raise PermissionError("Authentication required")
     if not user.can_use(tool_name):
-        raise PermissionError(f"User {user.username!r} is not allowed to use tool {tool_name!r}")
+        raise PermissionError(
+            f"MCP_PERMISSION_DENIED: User {user.username!r} is not allowed to use tool {tool_name!r}. "
+            "None of this MCP user's roles include it; an MCP administrator can add one on the "
+            "admin page. This is not an Odoo permission."
+        )
     if instance is not None and not user.can_access_instance(instance):
-        raise PermissionError(f"User {user.username!r} is not allowed to access Odoo instance {instance!r}")
+        raise PermissionError(
+            f"MCP_PERMISSION_DENIED: User {user.username!r} is not allowed to access Odoo instance "
+            f"{instance!r}. An MCP administrator can allow it on the admin page."
+        )
     return user
 
 

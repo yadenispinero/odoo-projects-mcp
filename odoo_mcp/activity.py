@@ -23,7 +23,7 @@ from pydantic import Field
 from mcp.server.fastmcp import Context, FastMCP
 
 from .auth import require_tool_access
-from .odoo_api import OdooApiError, OdooJson2
+from .odoo_api import OdooAccessError, OdooApiError, OdooJson2
 
 ACTIVITY_MODEL = "mail.activity"
 ACTIVITY_TYPE_MODEL = "mail.activity.type"
@@ -138,6 +138,8 @@ async def _require_exists(
     """Read a record or raise a validation error when it does not exist."""
     try:
         return await api.read(model, record_id, fields)
+    except OdooAccessError:
+        raise
     except OdooApiError:
         raise ActivityToolError("invalid_value", f"{label} {record_id} does not exist")
 
@@ -168,6 +170,8 @@ async def _resolve_activity_type(
     if type_id is not None:
         try:
             typ = await api.read(ACTIVITY_TYPE_MODEL, type_id, ["id", "name", "res_model"])
+        except OdooAccessError:
+            raise
         except OdooApiError:
             raise ActivityToolError("invalid_value", f"activity_type_id {type_id} does not exist")
     else:
@@ -201,6 +205,8 @@ async def _validate_user(api: OdooJson2, user_id: int) -> int:
     uid = _positive_id(user_id, "user_id")
     try:
         await api.read(USERS_MODEL, uid, ["id"])
+    except OdooAccessError:
+        raise
     except OdooApiError:
         raise ActivityToolError("invalid_value", f"user_id {uid} does not exist")
     return uid

@@ -28,10 +28,13 @@ async def admin_client(tmp_path, monkeypatch):
     app = Starlette(routes=create_admin_routes(directory, instance_directory=instances))
 
     class FakeOdoo:
-        def __init__(self, instance):
+        def __init__(self, instance, enforce_company=True):
             self.instance = instance
+            self.enforce_company = enforce_company
 
         async def test_credentials(self):
+            if self.enforce_company and "multi-company" in self.instance.base_url:
+                raise OdooApiError("This Odoo user can access multiple companies; pass company explicitly")
             if self.instance.base_url.startswith("https://invalid"):
                 raise OdooApiError("Odoo rejected project.project.search_read (HTTP 401)")
 
@@ -69,6 +72,16 @@ async def test_update_instance_is_not_saved_when_credential_check_fails(admin_cl
     record = instances.public_records()[0]
     assert record["base_url"] == "https://demo.odoo.example.test"
     assert record["api_key_configured"] is True
+
+
+async def test_connection_test_accepts_user_with_several_companies(admin_client):
+    client, instances = admin_client
+    response = await client.put("/admin/api/instances/demo", json={
+        "base_url": "https://multi-company.odoo.example.test", "database": "", "api_key": "",
+        "clear_api_key": False,
+    })
+    assert response.status_code == 200
+    assert instances.public_records()[0]["base_url"] == "https://multi-company.odoo.example.test"
 
 
 async def test_api_key_removal_requires_deactivation_and_blocks_reactivation(admin_client):

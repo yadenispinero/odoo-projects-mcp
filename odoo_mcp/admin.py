@@ -616,7 +616,8 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
         return JSONResponse({"message": "Connection and authenticated read succeeded."})
 
     async def verify_credentials(instance) -> None:
-        api = OdooJson2(instance)
+        # A connection test is not tied to one company, so users with several must pass it too.
+        api = OdooJson2(instance, enforce_company=False)
         try:
             await api.test_credentials()
         finally:

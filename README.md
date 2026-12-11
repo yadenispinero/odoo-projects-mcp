@@ -143,6 +143,7 @@ For a translation, pass the translated marked text with the same structure as th
 ## Security model and current limits
 
 - MCP roles restrict tool access and each user can be restricted to named Odoo instances; Odoo permissions and record rules provide a second authorization layer.
+- Permission errors name the layer that refused the call. `MCP_PERMISSION_DENIED` means the MCP user lacks a role or instance access: fix it on the admin page. `ODOO_PERMISSION_DENIED` means the MCP role allows the tool but the connection's Odoo user lacks the permission: fix it in Odoo. When Odoo reports them, the message lists the Odoo groups that allow the operation. Odoo record rules can also hide records from searches without any error, so a missing record may be a permission issue too.
 - The Odoo instance name is selected explicitly, and the configured URL must use HTTPS.
 - The default Compose binding is `127.0.0.1`; this is a local development setup, not a public deployment recipe.
 - Existing SQLite users keep all-instance access during schema migration to preserve current behavior. A `*` scope also grants access to instances added later; review and narrow user scopes as needed.

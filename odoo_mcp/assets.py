@@ -21,7 +21,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import Field
 
 from .auth import require_tool_access
-from .odoo_api import OdooJson2
+from .odoo_api import OdooAccessError, OdooJson2
 
 ASSET_MODEL = "maintenance.equipment"
 CATEGORY_MODEL = "maintenance.equipment.category"
@@ -718,6 +718,8 @@ def register_asset_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> None
         try:
             record = await api.read(REQUEST_MODEL, request_id, ["id", "is_software_asset", "archive"],
                                     context=dict(REQUEST_CONTEXT))
+        except OdooAccessError:
+            raise
         except Exception:
             raise AssetToolError("invalid_request", f"Request {request_id} does not exist")
         if not record.get("id") or not record.get("is_software_asset"):

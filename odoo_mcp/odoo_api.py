@@ -56,12 +56,20 @@ def _access_error(instance: str, model: str, method: str, odoo_message: Any) -> 
 class OdooJson2:
     def __init__(self, instance: OdooInstance, client: httpx.AsyncClient | None = None,
                  company: str | None = None, enforce_company: bool = True):
+        requested = company.strip() if isinstance(company, str) and company.strip() else None
+        if instance.company and requested and requested != instance.company:
+            raise OdooApiError(
+                f"MCP_COMPANY_RESTRICTED: Connection {instance.name!r} is restricted to company "
+                f"{instance.company!r} and cannot be used for {requested!r}. Omit company, or use "
+                "a connection that allows that company."
+            )
         self.instance = instance
         self.client = client or httpx.AsyncClient(timeout=20.0, follow_redirects=False)
         self._owns_client = client is None
         self._default_lang: str | None = None
         self._default_lang_loaded = False
-        self.requested_company = company.strip() if isinstance(company, str) and company.strip() else None
+        self.requested_company = requested or instance.company
+        self._uid: int | None = None
         self.enforce_company = enforce_company
         self.company_id: int | None = None
         self._company_loaded = False
@@ -90,6 +98,27 @@ class OdooJson2:
         if not isinstance(result, list):
             raise OdooApiError("Odoo returned an unexpected credential-check response")
 
+    async def accessible_companies(self) -> list[dict[str, Any]]:
+        """Companies the Odoo user may work in, ignoring any restriction of the connection."""
+        await self._get_default_lang()
+        return await self.search_read(
+            "res.company", self._company_domain(), ["id", "name"], 1000, "name asc, id asc"
+        )
+
+    async def user_login(self) -> str | None:
+        """Login of the Odoo user behind the connection, when Odoo lets the user read it."""
+        await self._get_default_lang()
+        if self._uid is None:
+            return self.instance.username
+        try:
+            return (await self.read("res.users", self._uid, ["login"])).get("login")
+        except OdooApiError:
+            return self.instance.username
+
+    def _company_domain(self) -> list[Any]:
+        # Odoo administrators can read every company, including those they may not work in.
+        return [["user_ids", "in", [self._uid]]] if self._uid is not None else []
+
     async def call(self, model: str, method: str, payload: dict[str, Any]) -> Any:
         if not self.instance.api_key:
             raise OdooApiError("No API key is configured for this Odoo instance")
@@ -117,7 +146,9 @@ class OdooJson2:
             return
         self._company_loading = True
         try:
-            domain = [["name", "=", self.requested_company]] if self.requested_company else []
+            domain = self._company_domain()
+            if self.requested_company:
+                domain = [["name", "=", self.requested_company], *domain]
             companies = await self.search_read(
                 "res.company", domain, ["id", "name"], 1000, "name asc, id asc"
             )
@@ -146,7 +177,7 @@ class OdooJson2:
             return self._default_lang
         try:
             if self.instance.api_type == "xmlrpc":
-                uid = await self._xmlrpc_authenticate()
+                uid = self._uid = await self._xmlrpc_authenticate()
                 context = await self._xmlrpc_request(
                     "/xmlrpc/2/object", "execute_kw",
                     (self.instance.database, uid, self.instance.api_key,
@@ -156,6 +187,8 @@ class OdooJson2:
                 context = await self._json2_request("res.users", "context_get", {})
             if isinstance(context, dict) and isinstance(context.get("lang"), str):
                 self._default_lang = context["lang"]
+            if isinstance(context, dict) and isinstance(context.get("uid"), int):
+                self._uid = context["uid"]
             self._default_lang_loaded = True
             return self._default_lang
         except OdooApiError:

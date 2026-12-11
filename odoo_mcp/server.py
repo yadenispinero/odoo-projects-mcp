@@ -890,7 +890,9 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             raise ValueError(f"Unknown Odoo instance {instance!r}; choose a configured instance explicitly")
         api = OdooJson2(configured[instance], enforce_company=False)
         try:
-            return await api.search_read("res.company", [], ["id", "name"], 1000, "name asc, id asc")
+            companies = await api.accessible_companies()
+            restricted = configured[instance].company
+            return [item for item in companies if not restricted or item["name"] == restricted]
         finally:
             await api.close()
 
@@ -1696,7 +1698,14 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             team_model, _ = await _helpdesk_model_names(api)
             metadata = await api.fields_get(team_model)
             _require_helpdesk_fields(team_model, metadata, ["name"] + list(values.keys() - {"name"}))
-            if company_id is not None: await api.read("res.company", company_id, ["id"])
+            if company_id is not None:
+                record = await api.read("res.company", company_id, ["id", "name"])
+                restricted = configured[instance].company
+                if restricted and record.get("name") != restricted:
+                    raise ValueError(
+                        f"MCP_COMPANY_RESTRICTED: Connection {instance!r} is restricted to company "
+                        f"{restricted!r}; company_id {company_id} is another company"
+                    )
             return {"team_id": await api.create(team_model, values)}
         finally:
             await api.close()
@@ -1721,7 +1730,14 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             team_model, _ = await _helpdesk_model_names(api)
             _require_helpdesk_fields(team_model, await api.fields_get(team_model), list(values))
             await api.read(team_model, team_id, ["id"])
-            if company_id is not None: await api.read("res.company", company_id, ["id"])
+            if company_id is not None:
+                record = await api.read("res.company", company_id, ["id", "name"])
+                restricted = configured[instance].company
+                if restricted and record.get("name") != restricted:
+                    raise ValueError(
+                        f"MCP_COMPANY_RESTRICTED: Connection {instance!r} is restricted to company "
+                        f"{restricted!r}; company_id {company_id} is another company"
+                    )
             return {"updated": await api.write(team_model, team_id, values)}
         finally:
             await api.close()

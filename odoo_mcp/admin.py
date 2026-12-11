@@ -78,6 +78,8 @@ ADMIN_PAGE = r"""<!doctype html>
     .hidden { display: none; } .token { overflow-wrap: anywhere; padding: 12px; background: #edf7ed; border: 1px solid #9bc99b; border-radius: 6px; }
     .error { color: #a32626; white-space: pre-wrap; }
     .notice { margin: 12px 0; padding: 10px 12px; border: 1px solid #9bc99b; border-radius: 6px; color: #185b28; background: #edf7ed; }
+    .notice.warning, .instance-warning { border-color: #d9b44a; color: #6b4a00; background: #fff8e1; }
+    .instance-warning { margin: 8px 0; padding: 8px 10px; border: 1px solid #d9b44a; border-radius: 6px; overflow-wrap: anywhere; }
     .notice.error { border-color: #d99; color: #a32626; background: #fff1f1; }
     .toast { position: fixed; z-index: 1000; right: 20px; bottom: 20px; display: flex; align-items: flex-start; justify-content: space-between; gap: 18px; width: min(480px, calc(100vw - 40px)); box-sizing: border-box; margin: 0; padding: 14px 16px; box-shadow: 0 8px 28px rgb(24 34 48 / 22%); }
     .toast.hidden { display: none; }
@@ -131,6 +133,8 @@ ADMIN_PAGE = r"""<!doctype html>
           <label id="instance-database-label" for="instance-database">Database (optional)</label><input id="instance-database" type="text" autocomplete="off">
           <div id="xmlrpc-fields"><label for="instance-username">Odoo username/login</label><input id="instance-username" type="text" autocomplete="username"></div>
           <label for="instance-api-key">Odoo API key</label><input id="instance-api-key" type="password" autocomplete="new-password">
+          <label for="instance-company">Company (optional)</label><input id="instance-company" type="text" maxlength="255" list="instance-companies" autocomplete="off"><datalist id="instance-companies"></datalist>
+          <p class="muted field-help">Exact Odoo company name. Fill it in to restrict this connection to that company. Leave it blank to allow every company of the Odoo user. Testing the connection loads the suggestions.</p>
           <p class="muted">When editing, leave the key blank to keep the saved key. Remove a saved key only after deactivating that instance.</p>
           <label class="muted"><input id="clear-instance-key" type="checkbox"> Remove the saved API key</label>
           <p class="muted">Test the exact connection settings before saving. Saving repeats the test on the server.</p>
@@ -195,10 +199,10 @@ ADMIN_PAGE = r"""<!doctype html>
   let editingInstanceActive = true;
   let testedInstancePayload = null;
   const token = () => sessionStorage.getItem(tokenKey) || '';
-  const notify = (text, isError = false) => {
+  const notify = (text, isError = false, isWarning = false) => {
     const message = document.querySelector('#global-message');
     document.querySelector('#global-message-text').textContent = text;
-    message.className = isError ? 'notice toast error' : 'notice toast';
+    message.className = isError ? 'notice toast error' : (isWarning ? 'notice toast warning' : 'notice toast');
   };
   document.querySelector('#dismiss-message').addEventListener('click', () => {
     document.querySelector('#global-message').classList.add('hidden');
@@ -271,6 +275,7 @@ ADMIN_PAGE = r"""<!doctype html>
     api_type: document.querySelector('#instance-api-type').value,
     database: document.querySelector('#instance-database').value.trim(),
     username: document.querySelector('#instance-username').value.trim(),
+    company: document.querySelector('#instance-company').value.trim(),
     api_key: document.querySelector('#instance-api-key').value,
     clear_api_key: document.querySelector('#clear-instance-key').checked,
     existing_name: editingInstance
@@ -279,6 +284,18 @@ ADMIN_PAGE = r"""<!doctype html>
   const invalidateInstanceTest = () => {
     testedInstancePayload = null;
     document.querySelector('#save-instance').disabled = true;
+  };
+  const suggestCompanies = names => {
+    const list = document.querySelector('#instance-companies'); list.replaceChildren();
+    for (const name of names) { const option = document.createElement('option'); option.value = name; list.append(option); }
+  };
+  const showAccess = async (item, userLine, warning) => {
+    try {
+      const access = await api('/instances/' + encodeURIComponent(item.name) + '/access');
+      userLine.textContent = 'Odoo user: ' + (access.username || item.username || 'unknown');
+    } catch (error) {
+      warning.textContent = 'Could not check this connection: ' + error.message; warning.classList.remove('hidden');
+    }
   };
   const resetInstanceForm = () => {
     editingInstance = null;
@@ -291,6 +308,8 @@ ADMIN_PAGE = r"""<!doctype html>
     document.querySelector('#instance-api-type').value = 'json2';
     document.querySelector('#instance-database').value = '';
     document.querySelector('#instance-username').value = '';
+    document.querySelector('#instance-company').value = '';
+    suggestCompanies([]);
     document.querySelector('#instance-api-key').value = '';
     document.querySelector('#clear-instance-key').checked = false;
     document.querySelector('#instance-api-key').disabled = false;
@@ -317,6 +336,11 @@ ADMIN_PAGE = r"""<!doctype html>
       const database = document.createElement('p'); database.className = 'instance-meta'; database.textContent = 'Database: ' + (item.database || 'not specified');
       const apiType = document.createElement('p'); apiType.className = 'instance-meta'; apiType.textContent = 'Connection mode: ' + item.api_type;
       const credential = document.createElement('p'); credential.className = 'instance-meta'; credential.textContent = 'API key: ' + (item.api_key_configured ? 'configured' : 'not configured');
+      const userLine = document.createElement('p'); userLine.className = 'instance-meta'; userLine.textContent = 'Odoo user: ' + (item.username || 'not known yet');
+      const companyLine = document.createElement('p'); companyLine.className = 'instance-meta';
+      companyLine.textContent = item.company ? 'Company: restricted to ' + item.company : 'Companies: all enabled for the Odoo user';
+      const warning = document.createElement('p'); warning.className = 'instance-warning hidden';
+      if (item.active) showAccess(item, userLine, warning);
       const edit = document.createElement('button'); edit.textContent = 'Edit'; edit.className = 'secondary';
       edit.addEventListener('click', () => {
         editingInstance = item.name;
@@ -327,6 +351,8 @@ ADMIN_PAGE = r"""<!doctype html>
         document.querySelector('#instance-api-type').value = item.api_type || 'json2';
         document.querySelector('#instance-database').value = item.database || '';
         document.querySelector('#instance-username').value = item.username || '';
+        document.querySelector('#instance-company').value = item.company || '';
+        suggestCompanies([]);
         document.querySelector('#instance-api-key').value = '';
         document.querySelector('#clear-instance-key').checked = false;
         document.querySelector('#instance-api-key').disabled = false;
@@ -340,10 +366,10 @@ ADMIN_PAGE = r"""<!doctype html>
         if (item.active && !confirm('Deactivate ' + item.name + '? MCP requests to this instance will stop. Existing user access assignments are retained.')) return;
         try {
           await api('/instances/' + encodeURIComponent(item.name) + '/status', {method:'PUT', body:JSON.stringify({active:!item.active})});
-          await loadInstances(); await loadUsers(); notify(item.active ? 'Instance deactivated.' : 'Instance reactivated.', false, 'instances');
-        } catch (error) { notify(error.message, true, 'instances'); }
+          await loadInstances(); await loadUsers(); notify(item.active ? 'Instance deactivated.' : 'Instance reactivated.', false);
+        } catch (error) { notify(error.message, true); }
       });
-      card.append(heading,url,database,apiType,credential,edit,toggle); list.append(card);
+      card.append(heading,url,database,apiType,userLine,companyLine,credential,warning,edit,toggle); list.append(card);
     }
   };
   document.querySelector('#cancel-instance').addEventListener('click', resetInstanceForm);
@@ -358,10 +384,10 @@ ADMIN_PAGE = r"""<!doctype html>
     if (event.target.checked && !editingInstanceActive) {
       testedInstancePayload = instancePayloadKey();
       document.querySelector('#save-instance').disabled = false;
-      notify('This inactive instance can have its saved key removed without a connection test.', false, 'instances');
+      notify('This inactive instance can have its saved key removed without a connection test.', false);
     }
   });
-  for (const selector of ['#instance-name', '#instance-url', '#instance-api-type', '#instance-database', '#instance-username', '#instance-api-key']) {
+  for (const selector of ['#instance-name', '#instance-url', '#instance-api-type', '#instance-database', '#instance-username', '#instance-company', '#instance-api-key']) {
     document.querySelector(selector).addEventListener('input', invalidateInstanceTest);
   }
   document.querySelector('#test-instance').addEventListener('click', async () => {
@@ -377,14 +403,15 @@ ADMIN_PAGE = r"""<!doctype html>
       if (testedPayload !== instancePayloadKey()) throw new Error('Settings changed during the test. Test again before saving.');
       testedInstancePayload = testedPayload;
       document.querySelector('#save-instance').disabled = false;
-      notify(result.message, false, 'instances');
-    } catch (error) { notify(error.message, true, 'instances'); }
+      suggestCompanies(result.companies);
+      notify(result.message + (result.warning ? ' Warning: ' + result.warning : ''), false, Boolean(result.warning));
+    } catch (error) { notify(error.message, true); }
   });
   document.querySelector('#save-instance').addEventListener('click', async () => {
     const payload = instancePayload();
     if (testedInstancePayload !== JSON.stringify(payload)) {
       invalidateInstanceTest();
-      notify('Test the current connection settings successfully before saving.', true, 'instances');
+      notify('Test the current connection settings successfully before saving.', true);
       return;
     }
     if (payload.clear_api_key && !confirm('Remove the saved API key from this inactive instance?')) return;
@@ -396,8 +423,8 @@ ADMIN_PAGE = r"""<!doctype html>
       } else {
         await api('/instances', {method:'POST', body:JSON.stringify(payload)});
       }
-      resetInstanceForm(); await loadInstances(); await loadUsers(); notify('Instance saved.', false, 'instances');
-    } catch (error) { notify(error.message, true, 'instances'); }
+      resetInstanceForm(); await loadInstances(); await loadUsers(); notify('Instance saved.', false);
+    } catch (error) { notify(error.message, true); }
   });
   const drawRoleBoxes = (container, chosen = []) => {
     container.replaceChildren();
@@ -551,6 +578,24 @@ async def _authorized_admin(request: Request, directory: UserDirectory):
     return user, None
 
 
+def _name_list(names: list[str], limit: int = 10) -> str:
+    shown = ", ".join(names[:limit])
+    return shown + (f", and {len(names) - limit} more" if len(names) > limit else "")
+
+
+def _company_warning(login: str | None, companies: list[str], restricted: str | None) -> str | None:
+    """Warn about a connection whose Odoo user reaches several companies; never blocks it."""
+    if len(companies) < 2:
+        return None
+    user = f"Odoo user {login!r}" if login else "This Odoo user"
+    found = f"{user} can access {len(companies)} companies: {_name_list(companies)}."
+    if restricted:
+        return (f"{found} The MCP restricts this connection to {restricted!r}, but the API key "
+                "itself still reaches the others.")
+    return (f"{found} This connection is not restricted to one, so every call must name the "
+            "company. To restrict it, fill in Company and test again.")
+
+
 def create_admin_routes(directory: UserDirectory, instance_names=(),
                         instance_directory: InstanceDirectory | None = None, on_instances_changed=None) -> list[Route]:
     configured_instances = sorted(set(instance_names))
@@ -608,20 +653,52 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
                 raise ValueError("clear_api_key must be true or false")
             instance = instance_directory.candidate(
                 body.get("name"), body.get("base_url"), body.get("database"), body.get("api_key"),
-                clear_api_key, body.get("api_type", "json2"), body.get("username"),
+                clear_api_key, body.get("api_type", "json2"), body.get("username"), body.get("company"),
             )
-            await verify_credentials(instance)
+            access = await verify_credentials(instance)
         except (ValueError, TypeError, OdooApiError) as exc:
             return JSONResponse({"detail": str(exc)}, status_code=400)
-        return JSONResponse({"message": "Connection and authenticated read succeeded."})
+        return JSONResponse({
+            "message": "Connection and authenticated read succeeded."
+            + (f" Odoo user: {access['username']}." if access["username"] else ""),
+            **access,
+        })
 
-    async def verify_credentials(instance) -> None:
+    async def verify_credentials(instance) -> dict:
+        """Test a connection and describe the Odoo user and companies behind it."""
         # A connection test is not tied to one company, so users with several must pass it too.
         api = OdooJson2(instance, enforce_company=False)
         try:
             await api.test_credentials()
+            companies = [str(item["name"]) for item in await api.accessible_companies()]
+            login = await api.user_login()
         finally:
             await api.close()
+        if not companies:
+            raise OdooApiError("The Odoo user cannot access any company")
+        if instance.company and companies.count(instance.company) != 1:
+            raise OdooApiError(
+                f"Company {instance.company!r} is not available to this Odoo user. "
+                f"Available: {_name_list(companies)}"
+            )
+        return {"username": login, "companies": companies,
+                "warning": _company_warning(login, companies, instance.company)}
+
+    async def instance_access(request: Request) -> Response:
+        """Live check of a saved connection and its Odoo user."""
+        _, error = await _authorized_admin(request, directory)
+        if error:
+            return error
+        if instance_directory is None:
+            return JSONResponse({"detail": "Instance management is not enabled"}, status_code=501)
+        instance = instance_directory.active_instances().get(request.path_params["name"])
+        if instance is None:
+            return JSONResponse({"detail": "Instance not found or inactive"}, status_code=404)
+        try:
+            # Companies are left out: the user's access can change in Odoo at any time.
+            return JSONResponse({"username": (await verify_credentials(instance))["username"]})
+        except OdooApiError as exc:
+            return JSONResponse({"detail": str(exc)}, status_code=400)
 
     async def create_instance(request: Request) -> Response:
         _, error = await _authorized_admin(request, directory)
@@ -633,7 +710,7 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
             body = await request.json()
             instance = instance_directory.candidate(
                 body.get("name"), body.get("base_url"), body.get("database"), body.get("api_key"),
-                False, body.get("api_type", "json2"), body.get("username")
+                False, body.get("api_type", "json2"), body.get("username"), body.get("company")
             )
             if instance.name in instance_directory.names(active_only=False):
                 return JSONResponse({"detail": "That instance name already exists"}, status_code=409)
@@ -670,7 +747,7 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
             instance = instance_directory.candidate(
                 name, body.get("base_url"), body.get("database"), body.get("api_key"),
                 clear_api_key, body.get("api_type", current.get("api_type", "json2")),
-                body.get("username", current.get("username")),
+                body.get("username", current.get("username")), body.get("company"),
             )
             if not clear_api_key:
                 await verify_credentials(instance)
@@ -792,6 +869,7 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
         Route("/admin/api/instances/test", test_instance, methods=["POST"]),
         Route("/admin/api/instances", list_instances, methods=["GET"]),
         Route("/admin/api/instances", create_instance, methods=["POST"]),
+        Route("/admin/api/instances/{name:str}/access", instance_access, methods=["GET"]),
         Route("/admin/api/instances/{name:str}/status", set_instance_status, methods=["PUT"]),
         Route("/admin/api/instances/{name:str}", update_instance, methods=["PUT"]),
         Route("/admin/api/users", list_users, methods=["GET"]),

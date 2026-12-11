@@ -38,6 +38,13 @@ async def admin_client(tmp_path, monkeypatch):
             if self.instance.base_url.startswith("https://invalid"):
                 raise OdooApiError("Odoo rejected project.project.search_read (HTTP 401)")
 
+        async def accessible_companies(self):
+            names = ["Alpha", "Beta"] if "multi-company" in self.instance.base_url else ["Alpha"]
+            return [{"id": number, "name": name} for number, name in enumerate(names, 1)]
+
+        async def user_login(self):
+            return "mcp-user"
+
         async def close(self):
             pass
 
@@ -102,3 +109,61 @@ async def test_api_key_removal_requires_deactivation_and_blocks_reactivation(adm
 
     response = await client.put("/admin/api/instances/demo/status", json={"active": True})
     assert response.status_code == 400
+
+
+MULTI = "https://multi-company.odoo.example.test"
+
+
+async def _test_connection(client, **values):
+    return await client.post("/admin/api/instances/test", json={
+        "name": "demo", "base_url": MULTI, "api_key": "key", **values,
+    })
+
+
+async def test_connection_test_warns_about_several_companies_without_blocking(admin_client):
+    client, _ = admin_client
+    response = await _test_connection(client)
+    data = response.json()
+    assert response.status_code == 200
+    assert data["username"] == "mcp-user" and data["companies"] == ["Alpha", "Beta"]
+    assert "can access 2 companies: Alpha, Beta" in data["warning"]
+    assert "not restricted" in data["warning"]
+
+    data = (await _test_connection(client, company="Alpha")).json()
+    assert "restricts this connection to 'Alpha'" in data["warning"]
+
+    data = (await _test_connection(client, base_url="https://one.odoo.example.test")).json()
+    assert data["warning"] is None
+
+
+async def test_connection_test_rejects_a_company_the_user_cannot_access(admin_client):
+    client, _ = admin_client
+    response = await _test_connection(client, company="Gamma")
+    assert response.status_code == 400
+    assert "'Gamma' is not available" in response.json()["detail"]
+
+
+async def test_connection_company_is_saved_kept_cleared_and_shown(admin_client):
+    client, instances = admin_client
+
+    async def save(**values):
+        response = await client.put("/admin/api/instances/demo", json={
+            "base_url": MULTI, "database": "", "api_key": "", "clear_api_key": False, **values,
+        })
+        assert response.status_code == 200
+        return (await client.get("/admin/api/instances")).json()["records"][0]["company"]
+
+    assert await save(company="Beta") == "Beta"
+    assert instances.active_instances()["demo"].company == "Beta"
+    reloaded = InstanceDirectory(str(instances.path), {})
+    assert reloaded.active_instances()["demo"].company == "Beta"
+    assert await save() == "Beta"  # a client that does not send the field keeps it
+    access = (await client.get("/admin/api/instances/demo/access")).json()
+    assert access == {"username": "mcp-user"}
+    assert await save(company="") is None
+
+
+async def test_connection_access_requires_an_administrator(admin_client):
+    client, _ = admin_client
+    response = await client.get("/admin/api/instances/demo/access", headers={"Authorization": "Bearer x"})
+    assert response.status_code in (401, 403)

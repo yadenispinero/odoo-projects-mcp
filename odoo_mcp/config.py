@@ -17,6 +17,7 @@ class OdooInstance:
     database: str | None = None
     api_type: str = "json2"
     username: str | None = None
+    company: str | None = None  # exact Odoo company name the connection is restricted to
 
 
 def validate_instance_name(name: object) -> str:
@@ -26,6 +27,17 @@ def validate_instance_name(name: object) -> str:
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", normalized):
         raise ValueError("Instance name must be 1 to 64 letters, numbers, hyphens, or underscores")
     return normalized
+
+
+def validate_company(company: object) -> str | None:
+    if company is None:
+        return None
+    if not isinstance(company, str):
+        raise ValueError("Company must be text")
+    normalized = company.strip()
+    if len(normalized) > 255:
+        raise ValueError("Company name must be 255 characters or fewer")
+    return normalized or None
 
 
 def validate_base_url(base_url: object) -> str:
@@ -62,6 +74,7 @@ def load_instances(path: str | None = None) -> dict[str, OdooInstance]:
             database=item.get("database"),
             api_type=item.get("api_type", "json2"),
             username=item.get("username"),
+            company=validate_company(item.get("company")),
         )
         if not isinstance(instances[name].api_type, str) or instances[name].api_type not in {"json2", "xmlrpc"}:
             raise ValueError(f"Instance {name!r} api_type must be json2 or xmlrpc")
@@ -93,6 +106,7 @@ class InstanceDirectory:
                     "api_key": instance.api_key,
                     "api_type": instance.api_type,
                     "username": instance.username,
+                    "company": instance.company,
                     "active": True,
                 }
                 for name, instance in initial_instances.items()
@@ -132,6 +146,7 @@ class InstanceDirectory:
                 "api_key": api_key,
                 "api_type": api_type,
                 "username": username.strip() if isinstance(username, str) and username.strip() else None,
+                "company": validate_company(item.get("company")),
                 "active": active,
             }
         if not any(item["active"] for item in records.values()):
@@ -157,7 +172,7 @@ class InstanceDirectory:
     def active_instances(self) -> dict[str, OdooInstance]:
         return {
             name: OdooInstance(name, str(item["base_url"]), item["api_key"], item["database"],
-                               str(item["api_type"]), item["username"])
+                               str(item["api_type"]), item["username"], item["company"])
             for name, item in self._records.items() if item["active"]
         }
 
@@ -169,13 +184,14 @@ class InstanceDirectory:
         return [
             {"name": name, "base_url": item["base_url"], "database": item["database"],
              "api_type": item["api_type"], "username": item["username"],
-             "active": item["active"], "api_key_configured": bool(item["api_key"])}
+             "company": item["company"], "active": item["active"], "api_key_configured": bool(item["api_key"])}
             for name, item in sorted(self._records.items())
         ]
 
     def candidate(self, name: object, base_url: object, database: object = None,
                   api_key: object = None, clear_api_key: bool = False,
-                  api_type: object = "json2", username: object = None) -> OdooInstance:
+                  api_type: object = "json2", username: object = None,
+                  company: object = None) -> OdooInstance:
         normalized_name = validate_instance_name(name)
         normalized_url = validate_base_url(base_url)
         if database is not None and not isinstance(database, str):
@@ -199,10 +215,12 @@ class InstanceDirectory:
         if api_type == "xmlrpc" and not normalized_database:
             raise ValueError("A database is required for XML-RPC connections")
         previous = self._records.get(normalized_name, {})
+        # None keeps the saved company; an empty text removes the restriction.
+        normalized_company = previous.get("company") if company is None else validate_company(company)
         key = None if clear_api_key else ((api_key.strip() if api_key and api_key.strip() else None)
                                           or previous.get("api_key"))
         return OdooInstance(normalized_name, normalized_url, key, normalized_database,
-                            str(api_type), normalized_username)
+                            str(api_type), normalized_username, normalized_company)
 
     def save(self, instance: OdooInstance, *, clear_api_key: bool = False) -> None:
         name = validate_instance_name(instance.name)
@@ -214,6 +232,7 @@ class InstanceDirectory:
             "database": instance.database,
             "api_type": instance.api_type,
             "username": instance.username,
+            "company": instance.company,
             "api_key": None if clear_api_key else (instance.api_key or previous.get("api_key")),
             "active": bool(previous.get("active", True)),
         }

@@ -11,7 +11,7 @@ from odoo_mcp.odoo_api import OdooApiError, OdooJson2
 INSTANCE = OdooInstance("test", "https://odoo.example.test", "secret")
 
 
-def backend(companies):
+def backend(companies, uid=None):
     """JSON-2 mock: ``companies`` are the res.company rows the Odoo user can see."""
     seen = []
 
@@ -19,11 +19,14 @@ def backend(companies):
         payload = json.loads(request.read())
         path = request.url.path
         if path.endswith("/res.users/context_get"):
-            return httpx.Response(200, json={"lang": "en_US"})
+            return httpx.Response(200, json={"lang": "en_US", **({"uid": uid} if uid else {})})
         if path.endswith("/res.company/search_read"):
             domain = payload.get("domain") or []
             rows = companies
             for field, op, value in domain:
+                if field == "user_ids":  # the fake's rows carry the users allowed in each one
+                    rows = [row for row in rows if value[0] in row["user_ids"]]
+                    continue
                 assert (field, op) == ("name", "=")
                 rows = [row for row in rows if row["name"] == value]
             return httpx.Response(200, json=rows)
@@ -120,4 +123,33 @@ async def test_scoping_can_be_disabled_for_admin_checks():
     api = OdooJson2(INSTANCE, client, enforce_company=False)
     await api.search_read("project.task", [], ["id"], 5)
     assert "allowed_company_ids" not in seen[0][1].get("context", {})
+    await client.aclose()
+
+
+RESTRICTED = OdooInstance("test", "https://odoo.example.test", "secret", company="Beta")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("company", [None, "Beta"])
+async def test_restricted_connection_uses_its_company(company):
+    client, seen = backend([{"id": 1, "name": "Alpha"}, {"id": 2, "name": "Beta"}])
+    api = OdooJson2(RESTRICTED, client, company=company)
+    await api.search_read("project.task", [], ["id"], 5)
+    assert seen[0][1]["context"]["allowed_company_ids"] == [2]
+    await client.aclose()
+
+
+def test_restricted_connection_refuses_another_company():
+    with pytest.raises(OdooApiError, match="MCP_COMPANY_RESTRICTED.*restricted to company 'Beta'.*'Alpha'"):
+        OdooJson2(RESTRICTED, company="Alpha")
+
+
+@pytest.mark.asyncio
+async def test_administrator_is_scoped_to_the_companies_it_may_work_in():
+    # Odoo administrators can read companies that are not among their allowed ones.
+    client, seen = backend([{"id": 1, "name": "Alpha", "user_ids": [7]},
+                            {"id": 2, "name": "Beta", "user_ids": [8]}], uid=7)
+    api = OdooJson2(INSTANCE, client)
+    await api.search_read("project.task", [], ["id"], 5)
+    assert seen[0][1]["context"]["allowed_company_ids"] == [1]
     await client.aclose()

@@ -17,6 +17,7 @@ from pydantic import Field
 from .admin import AdminPortMiddleware, create_admin_routes
 from .activity import register_activity_tools
 from .assets import register_asset_tools
+from .editorial import register_editorial_tools
 from .auth import BearerAuthMiddleware, UserDirectory, require_tool_access
 from .config import InstanceDirectory, OdooInstance, load_instances
 from .marked_text import MarkedTextError, convert_marked_text, pair_translation_terms
@@ -564,8 +565,12 @@ async def _website_url_base(api: OdooJson2, website_id: int) -> str:
 
 
 def _seo_value_matches(current: Any, old_value: str) -> bool:
-    """True when the current SEO value equals old_value (None current means empty)."""
-    if current is None:
+    """True when the current SEO value equals old_value.
+
+    Odoo returns False (JSON-2/XML-RPC) or None for an unset field; both count as empty,
+    so old_value "" matches them.
+    """
+    if current is None or current is False:
         return old_value in (None, "")
     return str(current) == old_value
 
@@ -3190,6 +3195,7 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             await api.close()
 
     register_asset_tools(mcp, target)
+    register_editorial_tools(mcp, target)
     register_activity_tools(mcp, target)
 
     return mcp

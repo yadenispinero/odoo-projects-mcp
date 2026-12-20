@@ -87,6 +87,29 @@ async def test_error_does_not_expose_response_body():
 
 
 @pytest.mark.asyncio
+async def test_editorial_user_error_preserves_odoo_message_for_stable_mapping():
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.path, json.loads(request.read())))
+        if request.url.path.endswith("/res.users/context_get"):
+            return httpx.Response(200, json={"lang": "en_US"})
+        return httpx.Response(400, json={
+            "name": "odoo.exceptions.UserError",
+            "message": "Variant must be approved before publishing.",
+        })
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    api = OdooJson2(OdooInstance("test", "https://odoo.example.test", "secret"), client, enforce_company=False)
+    with pytest.raises(OdooApiError, match="must be approved before publishing"):
+        await api.call("editorial.variant", "mark_published", {"ids": [42]})
+    assert calls[-1] == ("/json/2/editorial.variant/mark_published", {
+        "ids": [42], "context": {"lang": "en_US"},
+    })
+    await client.aclose()
+
+
+@pytest.mark.asyncio
 async def test_create_uses_json2_vals_list_shape():
     seen = {}
 

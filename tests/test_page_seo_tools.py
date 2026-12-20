@@ -368,3 +368,15 @@ async def test_update_page_seo_non_string_value_names_the_change(monkeypatch):
         await _update(fake, monkeypatch, [
             {"lang": "es_ES", "field": "website_meta_title", "old_value": None, "new_value": "x"},
         ])
+
+
+@pytest.mark.asyncio
+async def test_update_page_seo_accepts_empty_old_value_for_unset_field(monkeypatch):
+    fake = FakeOdoo(None)
+    fake.seo["es_ES"]["website_meta_title"] = False
+    result = await _update(fake, monkeypatch, [
+        {"lang": "es_ES", "field": "website_meta_title",
+         "old_value": "", "new_value": "Nuevo título"},
+    ])
+    assert result["updated"] is True
+    assert any(w["values"].get("website_meta_title") == "Nuevo título" for w in fake.writes)

@@ -4,8 +4,8 @@ import httpx
 import pytest
 from starlette.applications import Starlette
 
-from odoo_mcp.admin import ADMIN_PAGE, ROLE_GROUPS, create_admin_routes
-from odoo_mcp.auth import MCPUser, UserDirectory
+from odoo_mcp.admin import ADMIN_PAGE, ROLE_GROUPS, ROLE_LABELS, create_admin_routes
+from odoo_mcp.auth import ROLE_TOOLS, MCPUser, UserDirectory
 from odoo_mcp.config import InstanceDirectory, OdooInstance
 from odoo_mcp.odoo_api import OdooApiError
 
@@ -13,7 +13,17 @@ from odoo_mcp.odoo_api import OdooApiError
 def test_task_lifecycle_roles_are_exposed_in_admin_ui():
     roles = {role for group in ROLE_GROUPS for role in group["roles"]}
     assert {"task_editor", "task_archiver", "project_manager"} <= roles
-    assert "task_archiver: 'Archive and restore tasks'" in ADMIN_PAGE
+    assert ROLE_LABELS["task_archiver"] == "Archive and restore tasks"
+
+
+def test_every_role_is_listed_with_a_description_in_admin_ui():
+    grouped = [role for group in ROLE_GROUPS for role in group["roles"]]
+    assert len(grouped) == len(set(grouped))
+    assert set(grouped) == set(ROLE_TOOLS)
+    assert set(ROLE_LABELS) == set(ROLE_TOOLS)
+    assert all(isinstance(text, str) and text.strip() for text in ROLE_LABELS.values())
+    # The page reads the descriptions from the roles endpoint instead of keeping its own copy.
+    assert "labels = data.labels" in ADMIN_PAGE
 
 
 @pytest.fixture
@@ -52,6 +62,17 @@ async def admin_client(tmp_path, monkeypatch):
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         client.headers["Authorization"] = f"Bearer {token}"
         yield client, instances
+
+
+async def test_roles_endpoint_returns_a_description_for_every_role(admin_client):
+    client, _ = admin_client
+    response = await client.get("/admin/api/roles")
+    assert response.status_code == 200
+    data = response.json()
+    roles = {role for group in data["groups"] for role in group["roles"]}
+    assert {"asset_viewer", "editorial_publisher", "activity_editor"} <= roles
+    assert set(data["labels"]) == roles
+    assert data["labels"]["editorial_viewer"] == ROLE_LABELS["editorial_viewer"]
 
 
 async def test_create_instance_requires_successful_authenticated_read(admin_client):

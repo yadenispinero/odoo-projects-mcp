@@ -76,3 +76,31 @@ function searchPages() {
 ## n8n MCP Client
 
 Configure the MCP Client node with the Streamable HTTP URL ending in `/mcp` and a bearer token in its authorization settings. The node manages the MCP request format; no session setup is required by this server. The HTTP endpoint can also be called directly by n8n's HTTP Request node using the same JSON body and headers shown above.
+
+### Editorial Desk: find scheduled work and record a publication
+
+Give the n8n user the `editorial_viewer` and `editorial_publisher` roles. Configure the first MCP Client tool call as `search_editorial_variants` with the publisher's Odoo dispatcher ID:
+
+```json
+{
+  "instance": "demo",
+  "dispatcher_id": 7,
+  "states": ["scheduled"],
+  "limit": 20
+}
+```
+
+Use the returned variant IDs in the publishing workflow. After that workflow has successfully published a specific variant, call `mark_editorial_variant_published` with the result fields:
+
+```json
+{
+  "instance": "demo",
+  "variant_id": 42,
+  "published_url": "https://example.com/posts/demo-story",
+  "external_post_id": "demo-post-42"
+}
+```
+
+If the connection's Odoo user can access several companies, add `"company": "Demo Company"` (the exact Odoo company name) to every Editorial Desk call. Repeating `mark_editorial_variant_published` to correct the URL or post ID keeps the recorded publication time unless `published_datetime` is passed.
+
+The search selects only the records matching the supplied dispatcher and state. The MCP tool does not decide which result to publish or invoke an external platform; n8n owns those choices and actions.

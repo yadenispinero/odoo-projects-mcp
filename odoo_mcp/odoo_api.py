@@ -13,9 +13,27 @@ class OdooApiError(RuntimeError):
     """An Odoo API call failed without leaking authentication details."""
 
 
+class OdooUserError(OdooApiError):
+    """An Odoo business-rule UserError with the original user-facing message."""
+
+    def __init__(self, message: str, odoo_name: str = "odoo.exceptions.UserError"):
+        super().__init__(message)
+        self.odoo_name = odoo_name
+
+
 class OdooAccessError(OdooApiError):
     """The Odoo user of the connection lacks the permission for an operation."""
 
+
+# Odoo business-rule exceptions whose message is meant for the user. AccessError and
+# AccessDenied also derive from UserError in Odoo, but stay permission errors here.
+ODOO_USER_ERRORS = frozenset({
+    "odoo.exceptions.UserError",
+    "odoo.exceptions.ValidationError",
+    "odoo.exceptions.MissingError",
+    "odoo.exceptions.RedirectWarning",
+    "odoo.exceptions.LockError",
+})
 
 # Odoo's XML-RPC fault codes for AccessError and AccessDenied.
 XMLRPC_ACCESS_DENIED = 3
@@ -207,6 +225,15 @@ class OdooJson2:
             response.raise_for_status()
             return response.json()
         except httpx.HTTPStatusError as exc:
+            if model.startswith("editorial."):
+                try:
+                    error = exc.response.json()
+                except ValueError:
+                    error = None
+                if isinstance(error, dict) and error.get("name") in ODOO_USER_ERRORS:
+                    message = error.get("message")
+                    if isinstance(message, str) and message:
+                        raise OdooUserError(message, error["name"]) from exc
             if exc.response.status_code == 403:
                 try:
                     error = exc.response.json()

@@ -21,8 +21,48 @@ ROLE_GROUPS = [
     {"module": "Blog", "roles": ["blog_editor", "blog_publisher", "blog_scheduler"]},
     {"module": "Activities", "roles": ["activity_editor"]},
     {"module": "Information assets", "roles": ["asset_viewer", "asset_editor", "asset_archiver", "asset_maintenance_editor", "asset_maintenance_archiver"]},
+    {"module": "Editorial Desk", "roles": ["editorial_viewer", "editorial_editor", "editorial_catalog_editor", "editorial_scheduler", "editorial_status_editor", "editorial_publisher"]},
     {"module": "General access", "roles": ["viewer", "administrator"]},
 ]
+
+
+# Descriptions shown next to each role in the admin page; every role in ROLE_GROUPS needs one.
+ROLE_LABELS = {
+    "viewer": "View projects, tasks, tickets, Discuss channels, CRM opportunities, and pages",
+    "crm_editor": "Create, edit, change the stage of, archive, and restore CRM opportunities",
+    "partner_viewer": "View contacts and companies",
+    "partner_editor": "View, create, edit, archive, and restore contacts and companies",
+    "mail_template_viewer": "View email templates and Odoo models",
+    "mail_template_editor": "View, create, edit, archive, and restore email templates",
+    "mail_template_translator": "View and update the translated name, subject, and content of templates",
+    "task_editor": "Create and update tasks, change stages and states",
+    "task_archiver": "Archive and restore tasks",
+    "support_ticket_editor": "Edit subject, description, priority, team, stage, and assignee; remove the assignee",
+    "helpdesk_config_editor": "Create and edit Helpdesk stages and teams",
+    "purchase_viewer": "View purchase orders, vendors, lines, and amounts",
+    "purchase_manager": "Create RFQs, edit draft orders, and manage their lines",
+    "purchase_approver": "Confirm RFQs and turn them into purchase orders",
+    "vendor_bill_creator": "Create draft vendor bills from the billable lines of an order",
+    "website_editor": "Edit page content",
+    "publisher": "Publish and unpublish pages",
+    "blog_editor": "Search, read, create, and edit blog posts",
+    "blog_publisher": "Publish and unpublish blog posts",
+    "blog_scheduler": "Schedule blog posts for a future date",
+    "project_manager": "View, create, update, archive, and restore projects; view task stages",
+    "activity_editor": "Search and read mail activity follow-ups and list activity types; create, reschedule, reassign, or complete follow-ups",
+    "asset_viewer": "Search and read information assets, categories, options, users, employees, and software-asset maintenance requests",
+    "asset_editor": "Asset viewer tools plus create and update information assets and asset categories",
+    "asset_archiver": "Archive and reactivate information assets",
+    "asset_maintenance_editor": "Create, update, and set the stage or kanban state of software-asset maintenance requests",
+    "asset_maintenance_archiver": "Archive and reactivate software-asset maintenance requests",
+    "editorial_viewer": "List Editorial Desk catalogs; search and read publications and variants",
+    "editorial_editor": "Editorial viewer tools plus create and update publications and variants, set planned dates, link external references, and archive or restore publications",
+    "editorial_catalog_editor": "Editorial viewer tools plus create and update channels and catalog records (subjects, strategies, audiences, formats, brands, publishers, story types, campaigns)",
+    "editorial_scheduler": "Editorial viewer tools plus schedule an approved variant that already has a future planned date",
+    "editorial_status_editor": "Editorial viewer tools plus move variants to ready, written, waiting, discarded, or draft; never approve",
+    "editorial_publisher": "Editorial viewer tools plus mark variants uploaded, published, or errored",
+    "administrator": "All permissions available in the MCP",
+}
 
 
 ADMIN_PAGE = r"""<!doctype html>
@@ -167,30 +207,7 @@ ADMIN_PAGE = r"""<!doctype html>
   const tokenKey = 'odoo-mcp-admin-token';
   const login = document.querySelector('#login');
   const app = document.querySelector('#app');
-  const labels = {
-    viewer: 'View projects, tasks, tickets, Discuss channels, CRM opportunities, and pages',
-    crm_editor: 'Create, edit, change the stage of, archive, and restore CRM opportunities',
-    partner_viewer: 'View contacts and companies',
-    partner_editor: 'View, create, edit, archive, and restore contacts and companies',
-    mail_template_viewer: 'View email templates and Odoo models',
-    mail_template_editor: 'View, create, edit, archive, and restore email templates',
-    mail_template_translator: 'View and update the translated name, subject, and content of templates',
-    task_editor: 'Create and update tasks, change stages and states',
-    task_archiver: 'Archive and restore tasks',
-    support_ticket_editor: 'Edit subject, description, priority, team, stage, and assignee; remove the assignee',
-    helpdesk_config_editor: 'Create and edit Helpdesk stages and teams',
-    purchase_viewer: 'View purchase orders, vendors, lines, and amounts',
-    purchase_manager: 'Create RFQs, edit draft orders, and manage their lines',
-    purchase_approver: 'Confirm RFQs and turn them into purchase orders',
-    vendor_bill_creator: 'Create draft vendor bills from the billable lines of an order',
-    website_editor: 'Edit page content',
-    publisher: 'Publish and unpublish pages',
-    blog_editor: 'Search, read, create, and edit blog posts',
-    blog_publisher: 'Publish and unpublish blog posts',
-    blog_scheduler: 'Schedule blog posts for a future date',
-    project_manager: 'View, create, update, archive, and restore projects; view task stages',
-    administrator: 'All permissions available in the MCP'
-  };
+  let labels = {};
   let roleGroups = [];
   let instanceNames = [];
   let instanceRecords = [];
@@ -437,7 +454,7 @@ ADMIN_PAGE = r"""<!doctype html>
         const label = document.createElement('label');
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox'; checkbox.value = role; checkbox.checked = chosen.includes(role);
-        label.append(checkbox, document.createTextNode(role + ' — ' + labels[role]));
+        label.append(checkbox, document.createTextNode(role + ' — ' + (labels[role] || 'No description')));
         options.append(label);
       }
       groupBox.append(heading, options); container.append(groupBox);
@@ -504,6 +521,7 @@ ADMIN_PAGE = r"""<!doctype html>
     try {
       const [data] = await Promise.all([api('/roles'), loadInstances()]);
       roleGroups = data.groups;
+      labels = data.labels || {};
       updateConnectionFields();
       showAdminView('connections');
       drawRoleBoxes(document.querySelector('#new-roles'), ['viewer']);
@@ -615,7 +633,7 @@ def create_admin_routes(directory: UserDirectory, instance_names=(),
         _, error = await _authorized_admin(request, directory)
         if error:
             return error
-        return JSONResponse({"groups": ROLE_GROUPS})
+        return JSONResponse({"groups": ROLE_GROUPS, "labels": ROLE_LABELS})
 
     async def list_users(request: Request) -> Response:
         _, error = await _authorized_admin(request, directory)

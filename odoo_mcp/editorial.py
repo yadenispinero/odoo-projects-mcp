@@ -755,14 +755,17 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
         finally: await api.close()
 
     @mcp.tool()
-    async def get_editorial_variant(instance: str, variant_id: int, ctx: Context,
+    async def get_editorial_variant(instance: str, variant_id: int, ctx: Context, lang: str | None = None,
                                     company: CompanyArg = None) -> dict[str, Any]:
-        """Read a variant, including state, approval and publishing status."""
+        """Read a variant, including state, approval and publishing status. Optional lang (an active
+        res.lang code) reads the translatable texts in that language; Odoo falls back to the source text
+        where a language has no translation."""
         require_tool_access("get_editorial_variant", instance); rid = _id(variant_id, "variant_id")
         api = api_for(instance, company)
         try:
             meta = await _meta(api, VARIANT)
-            return await api.read(VARIANT, rid, _fields(meta, VAR_READ))
+            context = await _lang(api, lang)
+            return await api.read(VARIANT, rid, _fields(meta, VAR_READ), context=context or None)
         finally: await api.close()
 
     @mcp.tool()
@@ -870,14 +873,25 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
 
     @mcp.tool()
     async def mark_editorial_variant_uploaded(instance: str, variant_ids: list[int],
-                                               ctx: Context, company: CompanyArg = None) -> dict[str, Any]:
-        """Record that publisher automation uploaded variants without publishing them."""
+                                               ctx: Context, external_post_id: str | None = None,
+                                               company: CompanyArg = None) -> dict[str, Any]:
+        """Record that publisher automation uploaded variants without publishing them.
+        external_post_id (the platform's id of the draft or private upload) needs exactly one variant;
+        it is stored after the state change."""
         require_tool_access("mark_editorial_variant_uploaded", instance)
         ids = _variant_ids(variant_ids)
+        if external_post_id is not None:
+            if not isinstance(external_post_id, str) or not external_post_id.strip():
+                raise EditorialError("invalid_value", "external_post_id must be non-empty text")
+            if len(ids) != 1:
+                raise EditorialError("invalid_value", "external_post_id needs exactly one variant")
         api = api_for(instance, company)
         try:
             meta = await _meta(api, VARIANT)
             variants = await _run_variant_action(api, meta, "action_mark_uploaded", ids)
+            if external_post_id is not None:
+                await api.write(VARIANT, ids[0], {"external_post_id": external_post_id.strip()})
+                variants = [{**variants[0], "external_post_id": external_post_id.strip()}] if variants else variants
             return {"variants": variants}
         finally:
             await api.close()

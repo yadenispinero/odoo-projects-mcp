@@ -57,6 +57,7 @@ class FakeOdoo:
     variant_publication = {}
     created = []
     contexts = []
+    read_contexts = []
 
     def __init__(self, instance, company=None, **kwargs):
         self.instance = instance
@@ -137,6 +138,7 @@ class FakeOdoo:
 
     async def read(self, model, record_id, fields, context=None):
         self.reads.append((model, record_id, list(fields)))
+        self.read_contexts.append(context)
         row = dict(self.variants.get(record_id, {"id": record_id}))
         row.update({"published_url": "https://example.com/post", "external_post_id": "demo-1",
                     "published_datetime": "2026-04-03 09:30:00"})
@@ -146,6 +148,7 @@ class FakeOdoo:
 def setup_tools(monkeypatch, role, state="scheduled", approved=True, planned=FUTURE):
     FakeOdoo.calls = []
     FakeOdoo.reads = []
+    FakeOdoo.read_contexts = []
     FakeOdoo.searches = []
     FakeOdoo.failure = None
     FakeOdoo.companies = []
@@ -1042,3 +1045,33 @@ async def test_user_errors_of_every_editorial_model_keep_their_message(model):
     with pytest.raises(OdooUserError, match="Minimum is above maximum"):
         await api.call(model, "create", {"vals_list": [{}]})
     await api.client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_get_variant_reads_in_the_requested_language(monkeypatch):
+    tools, token = setup_tools(monkeypatch, "editorial_viewer")
+    try:
+        await tools["get_editorial_variant"]("demo", 2, ctx=None, lang="en_US")
+        await tools["get_editorial_variant"]("demo", 2, ctx=None)
+        with pytest.raises(EditorialError, match="invalid_language"):
+            await tools["get_editorial_variant"]("demo", 2, ctx=None, lang="")
+    finally:
+        current_mcp_user.reset(token)
+    assert FakeOdoo.read_contexts == [{"lang": "en_US"}, None]
+
+
+@pytest.mark.asyncio
+async def test_mark_uploaded_stores_the_external_post_id(monkeypatch):
+    tools, token = setup_tools(monkeypatch, "editorial_publisher")
+    try:
+        with pytest.raises(ValueError, match="exactly one variant"):
+            await tools["mark_editorial_variant_uploaded"]("demo", [2, 3], ctx=None, external_post_id="demo-7")
+        with pytest.raises(ValueError, match="non-empty text"):
+            await tools["mark_editorial_variant_uploaded"]("demo", [2], ctx=None, external_post_id=" ")
+        assert FakeOdoo.calls == []
+        result = await tools["mark_editorial_variant_uploaded"]("demo", [2], ctx=None, external_post_id=" demo-7 ")
+    finally:
+        current_mcp_user.reset(token)
+    assert FakeOdoo.calls[-2:] == [("editorial.variant", "action_mark_uploaded", {"ids": [2]}),
+                                   ("editorial.variant", "write", {"ids": [2], "vals": {"external_post_id": "demo-7"}})]
+    assert result["variants"][0]["external_post_id"] == "demo-7"

@@ -956,6 +956,52 @@ async def test_archive_publication_without_active_field(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_list_options_details_adds_editable_fields(monkeypatch):
+    tools, token = setup_write_tools(monkeypatch, "editorial_viewer")
+    FakeOdoo.meta_overrides["editorial.format"] = {**FORMAT_META, "writing_guidelines": {"type": "text"}}
+    try:
+        await tools["list_editorial_options"]("demo", ctx=None, catalog="formats", details=True)
+        await tools["list_editorial_options"]("demo", ctx=None, catalog="channels", details=True)
+        await tools["list_editorial_options"]("demo", ctx=None, catalog="formats")
+        with pytest.raises(EditorialError, match="invalid_value"):
+            await tools["list_editorial_options"]("demo", ctx=None, details="yes")
+    finally:
+        current_mcp_user.reset(token)
+    fields = {model: [] for model in ("editorial.format", "editorial.channel")}
+    for model, _, wanted, _ in FakeOdoo.searches:
+        if model in fields: fields[model].append(wanted)
+    assert {"min_chars", "max_chars", "needs_hashtags", "writing_guidelines"} <= set(fields["editorial.format"][0])
+    assert "hashtag_max" not in fields["editorial.format"][0]       # the database has no such field
+    assert {"tone", "url", "lang_ids"} <= set(fields["editorial.channel"][0])
+    assert fields["editorial.format"][1] == ["id", "name"]
+
+
+@pytest.mark.asyncio
+async def test_get_publication_returns_references(monkeypatch):
+    tools, token = setup_write_tools(monkeypatch, "editorial_viewer")
+    FakeOdoo.publication_variants = {1: []}
+    try:
+        row = await tools["get_editorial_publication"]("demo", 1, ctx=None)
+    finally:
+        current_mcp_user.reset(token)
+    ref_search = [s for s in FakeOdoo.searches if s[0] == "editorial.reference"]
+    assert ref_search and ref_search[0][1] == [["publication_id", "=", 1]]
+    assert "notes" in ref_search[0][2] and "url" in ref_search[0][2]
+    assert row["references"] == [] and row["references_truncated"] is False
+
+
+@pytest.mark.asyncio
+async def test_create_reference_with_notes(monkeypatch):
+    await run_write(monkeypatch, "editorial_editor", "create_editorial_reference", "demo", 1,
+                    "https://example.com/doc", "draft", notes="Demo warning")
+    assert FakeOdoo.created == [("editorial.reference", {
+        "publication_id": 1, "url": "https://example.com/doc", "role": "draft", "notes": "Demo warning"})]
+    with pytest.raises(EditorialError, match="invalid_value"):
+        await run_write(monkeypatch, "editorial_editor", "create_editorial_reference", "demo", 1,
+                        "https://example.com/doc", "draft", notes=5)
+
+
+@pytest.mark.asyncio
 async def test_list_options_include_archived_uses_active_test_only_where_possible(monkeypatch):
     tools, token = setup_write_tools(monkeypatch, "editorial_viewer")
     FakeOdoo.meta_overrides["editorial.stage"] = {"name": {"type": "char"}}

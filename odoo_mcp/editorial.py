@@ -73,7 +73,10 @@ CATALOGS: dict[str, tuple[str, tuple[str, ...], frozenset[str]]] = {
     "campaigns": ("utm.campaign", ("name",), frozenset()),
 }
 REFERENCE = "editorial.reference"
-REFERENCE_READ = ("id", "name", "url", "role", "kind", "provider", "external_id", "publication_id", "variant_id")
+REFERENCE_READ = ("id", "name", "url", "role", "kind", "provider", "external_id", "publication_id", "variant_id",
+                  "notes")
+# References returned with one publication.
+MAX_REFERENCES = 100
 MAX_LIMIT = 100
 MAX_ERROR_MESSAGE = 2000
 VARIANT_STATES = frozenset({"draft", "ready", "written", "waiting_media", "waiting_translation",
@@ -470,16 +473,21 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
 
     @mcp.tool()
     async def list_editorial_options(instance: str, ctx: Context, catalog: str | None = None,
-                                     company: CompanyArg = None, include_archived: bool = False) -> dict[str, Any]:
+                                     company: CompanyArg = None, include_archived: bool = False,
+                                     details: bool = False) -> dict[str, Any]:
         """List IDs and labels from Editorial Desk catalogs and active languages.
 
         include_archived=True also lists archived records of catalogs that can be archived, each
         row then carrying its active flag, so a caller can match existing names before creating.
-        Languages are always the active ones."""
+        details=True also returns the fields each catalog can be edited with (for channels, their
+        style; for formats, lengths, hashtags and writing guidelines). Languages are always the
+        active ones."""
         require_tool_access("list_editorial_options", instance)
         if catalog is not None and catalog not in OPTIONS: raise EditorialError("invalid_value", "Unknown catalog")
         if not isinstance(include_archived, bool):
             raise EditorialError("invalid_value", "include_archived must be boolean")
+        if not isinstance(details, bool):
+            raise EditorialError("invalid_value", "details must be boolean")
         api = api_for(instance, company)
         try:
             await _meta(api, VARIANT)
@@ -487,7 +495,12 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
             for key, (model, fields) in OPTIONS.items():
                 if catalog is None or catalog == key:
                     meta = await _meta(api, model)
-                    available = _fields(meta, tuple(fields))
+                    wanted = tuple(fields)
+                    if details and key == "channels":
+                        wanted = (*wanted, *(f for f in CHANNEL_WRITABLE if f not in wanted))
+                    elif details and key in CATALOGS:
+                        wanted = (*wanted, *(f for f in CATALOGS[key][1] if f not in wanted))
+                    available = _fields(meta, wanted)
                     context = None
                     if include_archived and key != "languages" and "active" in meta:
                         available.append("active")
@@ -549,16 +562,21 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
     @mcp.tool()
     async def create_editorial_reference(instance: str, publication_id: int, url: str, role: str, ctx: Context,
                                          name: str | None = None, variant_id: int | None = None,
-                                         kind: str | None = None, company: CompanyArg = None) -> dict[str, Any]:
+                                         kind: str | None = None, company: CompanyArg = None,
+                                         notes: str | None = None) -> dict[str, Any]:
         """Link an external http(s) URL to a publication and optionally one of its variants.
 
         role is source, draft, media, or other; optional kind is document, image, video, audio,
-        page, folder, or other (Odoo's default: document). Odoo fills an empty name from the URL."""
+        page, folder, or other (Odoo's default: document); optional notes is plain text. Odoo
+        fills an empty name from the URL."""
         require_tool_access("create_editorial_reference", instance)
         values: dict[str, Any] = {"publication_id": _id(publication_id, "publication_id"),
                                   "url": _http_url(url, "url"), "role": role}
         if name is not None: values["name"] = name
         if kind is not None: values["kind"] = kind
+        if notes is not None:
+            if not isinstance(notes, str): raise EditorialError("invalid_value", "notes must be text")
+            values["notes"] = notes
         if variant_id is not None: values["variant_id"] = _id(variant_id, "variant_id")
         api = api_for(instance, company)
         try:
@@ -637,13 +655,19 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
     @mcp.tool()
     async def get_editorial_publication(instance: str, publication_id: int, ctx: Context,
                                         company: CompanyArg = None) -> dict[str, Any]:
-        """Read a publication and up to 100 variant summaries; variants_truncated is true when it has more."""
+        """Read a publication, up to 100 variant summaries (variants_truncated is true when it has
+        more) and up to 100 of its external references (references_truncated likewise)."""
         require_tool_access("get_editorial_publication", instance); rid = _id(publication_id, "publication_id")
         api = api_for(instance, company)
         try:
             meta = await _meta(api, PUBLICATION); var_meta = await _meta(api, VARIANT)
             row = await api.read(PUBLICATION, rid, _fields(meta, PUB_READ))
             await _attach_variants(api, var_meta, [row])
+            ref_meta = await _meta(api, REFERENCE)
+            refs = await api.search_read(REFERENCE, [["publication_id", "=", rid]], _fields(ref_meta, REFERENCE_READ),
+                                         MAX_REFERENCES + 1, "sequence asc, id asc")
+            row["references"] = refs[:MAX_REFERENCES]
+            row["references_truncated"] = len(refs) > MAX_REFERENCES
             return row
         finally: await api.close()
 

@@ -1075,3 +1075,83 @@ async def test_mark_uploaded_stores_the_external_post_id(monkeypatch):
     assert FakeOdoo.calls[-2:] == [("editorial.variant", "action_mark_uploaded", {"ids": [2]}),
                                    ("editorial.variant", "write", {"ids": [2], "vals": {"external_post_id": "demo-7"}})]
     assert result["variants"][0]["external_post_id"] == "demo-7"
+
+
+PLAN_CHANNEL_META = {"name": {"type": "char"}, "platform": {"type": "selection"}, "sequence": {"type": "integer"},
+                     "slot_ids": {"type": "one2many", "relation": "editorial.channel.slot"},
+                     "auto_plan": {"type": "boolean"}, "plan_tz": {"type": "selection"},
+                     "min_gap_days": {"type": "float"}}
+SLOT_META = {"channel_id": {"type": "many2one", "relation": "editorial.channel"},
+             "weekday": {"type": "selection"}, "hour": {"type": "float"}}
+
+
+def _plan_rows(monkeypatch):
+    original = FakeOdoo.search_read
+
+    async def search_read(self, model, domain, fields, limit, order="id desc", context=None, offset=0):
+        rows = {
+            "editorial.channel": [
+                {"id": 9, "name": "Demo page", "platform": "linkedin", "auto_plan": True,
+                 "plan_tz": "Europe/Berlin", "min_gap_days": 2.0},
+                {"id": 10, "name": "Demo blog", "platform": "blog", "auto_plan": False, "plan_tz": False,
+                 "min_gap_days": 0.0},
+            ],
+            "editorial.channel.slot": [
+                {"id": 1, "channel_id": [9, "Demo page"], "weekday": "2", "hour": 9.0},
+                {"id": 2, "channel_id": [9, "Demo page"], "weekday": "4", "hour": 17.5},
+                {"id": 3, "channel_id": [9, "Demo page"], "weekday": "5", "hour": 8 + 59.9999 / 60},
+            ],
+            "editorial.format": [{"id": 3, "name": "Demo post", "takes_slot": True},
+                                 {"id": 4, "name": "Demo comment", "takes_slot": False}],
+        }
+        if model in rows:
+            await original(self, model, domain, fields, limit, order, context, offset)
+            return [{field: row[field] for field in fields if field in row} for row in rows[model]]
+        return await original(self, model, domain, fields, limit, order, context, offset)
+
+    monkeypatch.setattr(FakeOdoo, "search_read", search_read)
+
+
+@pytest.mark.asyncio
+async def test_planning_config_returns_slots_per_channel(monkeypatch):
+    tools, token = setup_write_tools(monkeypatch, "editorial_viewer")
+    FakeOdoo.meta_overrides.update({"editorial.channel": PLAN_CHANNEL_META, "editorial.channel.slot": SLOT_META,
+                                    "editorial.format": {**FORMAT_META, "takes_slot": {"type": "boolean"}}})
+    _plan_rows(monkeypatch)
+    try:
+        result = await tools["get_editorial_planning_config"]("demo", ctx=None)
+    finally:
+        current_mcp_user.reset(token)
+    assert result["supported"] is True
+    page, blog = result["channels"]
+    assert page["slots"] == [{"weekday": 2, "hour": "09:00"}, {"weekday": 4, "hour": "17:30"},
+                             {"weekday": 5, "hour": "09:00"}]
+    assert (page["auto_plan"], page["plan_tz"], page["min_gap_days"]) == (True, "Europe/Berlin", 2.0)
+    assert blog["slots"] == [] and blog["plan_tz"] is None and blog["auto_plan"] is False
+    assert [f["takes_slot"] for f in result["formats"]] == [True, False]
+    slot_search = [s for s in FakeOdoo.searches if s[0] == "editorial.channel.slot"][0]
+    assert slot_search[1] == [["channel_id", "in", [9, 10]]]
+    assert not FakeOdoo.calls and not FakeOdoo.created
+
+
+@pytest.mark.asyncio
+async def test_planning_config_with_older_module_returns_nulls(monkeypatch):
+    tools, token = setup_write_tools(monkeypatch, "editorial_viewer")
+    _plan_rows(monkeypatch)
+    try:
+        result = await tools["get_editorial_planning_config"]("demo", ctx=None)
+    finally:
+        current_mcp_user.reset(token)
+    assert result["supported"] is False
+    assert all(c["slots"] is None and c["auto_plan"] is None and c["plan_tz"] is None
+               and c["min_gap_days"] is None for c in result["channels"])
+    assert all(f["takes_slot"] is None for f in result["formats"])
+    assert not [s for s in FakeOdoo.searches if s[0] == "editorial.channel.slot"]
+    channel_fields = [s[2] for s in FakeOdoo.searches if s[0] == "editorial.channel"][0]
+    assert channel_fields == ["id", "name", "platform"]
+
+
+def test_planning_config_is_a_read_tool_of_every_editorial_role():
+    for role, tools in ROLE_TOOLS.items():
+        if role.startswith("editorial_"):
+            assert "get_editorial_planning_config" in tools, role

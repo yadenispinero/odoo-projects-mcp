@@ -44,6 +44,11 @@ OPTIONS = {
     "stages": ("editorial.stage", ["id", "name"]),
     "languages": ("res.lang", ["id", "name", "code"]),
 }
+# Publishing plan of each channel (module 0.3.0+): read for external planners such as n8n.
+SLOT = "editorial.channel.slot"
+PLAN_CHANNEL_FIELDS = ("auto_plan", "plan_tz", "min_gap_days")
+MAX_PLAN_CHANNELS = 1000
+MAX_PLAN_SLOTS = 5000
 # Writable business fields of editorial.channel, taken from the module. Excluded: active (no
 # channel archive tool), color (display only), and the computed allowed_format_ids/variant_count.
 CHANNEL = "editorial.channel"
@@ -508,6 +513,48 @@ def register_editorial_tools(mcp: FastMCP, target: Callable[..., OdooJson2]) -> 
                     result[key] = await api.search_read(model, [["active", "=", True]] if key == "languages" else [],
                                                         available, 1000, "name asc, id asc", context=context)
             return result
+        finally: await api.close()
+
+    @mcp.tool()
+    async def get_editorial_planning_config(instance: str, ctx: Context,
+                                            company: CompanyArg = None) -> dict[str, Any]:
+        """Read the publishing plan of the active channels and whether each format takes a slot.
+
+        Each channel returns auto_plan, plan_tz (time zone of its slots), min_gap_days (0 = no
+        minimum) and slots: [{weekday: 1 Monday..7 Sunday, hour: "HH:MM" local time}], sorted.
+        Formats return takes_slot (false for comments). Read-only: choosing dates stays in the
+        caller. With a module version without these fields, supported is false and the values
+        are null."""
+        require_tool_access("get_editorial_planning_config", instance); api = api_for(instance, company)
+        try:
+            await _meta(api, VARIANT)
+            channel_meta = await _meta(api, CHANNEL)
+            format_meta = await _meta(api, "editorial.format")
+            supported = "slot_ids" in channel_meta
+            plan_fields = [field for field in PLAN_CHANNEL_FIELDS if field in channel_meta]
+            channels = await api.search_read(CHANNEL, [], ["id", "name", "platform", *plan_fields],
+                                             MAX_PLAN_CHANNELS, "sequence asc, name asc, id asc")
+            slots: dict[int, list[dict[str, Any]]] = {}
+            if supported and channels:
+                rows = await api.search_read(SLOT, [["channel_id", "in", [c["id"] for c in channels]]],
+                                             ["id", "channel_id", "weekday", "hour"], MAX_PLAN_SLOTS,
+                                             "channel_id asc, weekday asc, hour asc, id asc")
+                for row in rows:
+                    channel = row.get("channel_id")
+                    channel_id = channel[0] if isinstance(channel, list) else channel
+                    minutes = round(float(row.get("hour") or 0) * 60)
+                    slots.setdefault(channel_id, []).append(
+                        {"weekday": int(row["weekday"]), "hour": "%02d:%02d" % divmod(minutes, 60)})
+            for channel in channels:
+                for field in PLAN_CHANNEL_FIELDS:
+                    value = channel.get(field) if field in plan_fields else None
+                    channel[field] = None if field == "plan_tz" and value is False else value
+                channel["slots"] = slots.get(channel["id"], []) if supported else None
+            format_fields = ["id", "name", *(["takes_slot"] if "takes_slot" in format_meta else [])]
+            formats = await api.search_read("editorial.format", [], format_fields, 1000, "sequence asc, name asc, id asc")
+            for row in formats:
+                row.setdefault("takes_slot", None)
+            return {"supported": supported, "channels": channels, "formats": formats}
         finally: await api.close()
 
     @mcp.tool()

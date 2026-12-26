@@ -89,6 +89,15 @@ async def test_roles_endpoint_returns_a_description_for_every_role(admin_client)
     assert data["labels"]["editorial_viewer"] == ROLE_LABELS["editorial_viewer"]
 
 
+def test_admin_page_follows_the_system_color_scheme_with_a_saved_override():
+    assert "useMediaQuery('(prefers-color-scheme: dark)'" in ADMIN_PAGE
+    assert "localStorage.setItem(THEME_KEY, next)" in ADMIN_PAGE
+    assert '<meta name="color-scheme" content="light dark">' in ADMIN_PAGE
+    # Colors outside the theme definition come from the palette, so both modes stay readable.
+    script = ADMIN_PAGE[ADMIN_PAGE.index("const tokenBoxSx"):]
+    assert re.findall(r"#[0-9a-fA-F]{6}", script) == ["#edf7ed"]
+
+
 def test_admin_page_loads_nothing_from_other_origins():
     assert "https://" not in ADMIN_PAGE.split("<body>")[0]
     assert re.findall(r'src="([^"]+)"', ADMIN_PAGE) == [

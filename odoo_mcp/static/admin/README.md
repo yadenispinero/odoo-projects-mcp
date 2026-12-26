@@ -17,4 +17,6 @@ Tarball integrity (sha512, from the npm registry):
 - `mui-material-5.15.10.tgz`: `sha512-YJJGHjwDOucecjDEV5l9ISTCo+l9YeWrho623UajzoHRYxuKUmwrGVYOW4PKwGvCx9SU9oklZnbbi2Clc5XZHw==`
 - `fontsource-roboto-5.1.0.tgz`: `sha512-cFRRC1s6RqPygeZ8Uw/acwVHqih8Czjt6Q0MwoUoDe9U3m4dH1HmNDRBZyqlMSFwgNAUKgFImncKdmDHyKpwdg==`
 
+`admin.js` is the page's own script, written for this project; it is served from here so the page needs no inline scripts.
+
 To update one, run `npm pack <package>@<version>`, copy the same file from the tarball, and update this table and `ADMIN_ASSETS` in `odoo_mcp/admin.py`.

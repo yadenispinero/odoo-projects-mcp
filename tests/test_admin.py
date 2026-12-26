@@ -6,7 +6,8 @@ import pytest
 from starlette.applications import Starlette
 
 from odoo_mcp.admin import (
-    ADMIN_ASSETS, ADMIN_PAGE, ADMIN_STATIC_DIR, ROLE_GROUPS, ROLE_LABELS, create_admin_routes,
+    ADMIN_ASSETS, ADMIN_PAGE, ADMIN_REQUEST_HEADER, ADMIN_SESSION_COOKIE, ADMIN_SESSION_SECONDS, ADMIN_STATIC_DIR,
+    MAX_ADMIN_SESSIONS, AdminSessions, ROLE_GROUPS, ROLE_LABELS, create_admin_routes,
 )
 from odoo_mcp.auth import ROLE_TOOLS, MCPUser, UserDirectory
 from odoo_mcp.config import InstanceDirectory, OdooInstance
@@ -19,6 +20,9 @@ def test_task_lifecycle_roles_are_exposed_in_admin_ui():
     assert ROLE_LABELS["task_archiver"] == "Archive and restore tasks"
 
 
+ADMIN_SCRIPT = (ADMIN_STATIC_DIR / "admin.js").read_text(encoding="utf-8")
+
+
 def test_every_role_is_listed_with_a_description_in_admin_ui():
     grouped = [role for group in ROLE_GROUPS for role in group["roles"]]
     assert len(grouped) == len(set(grouped))
@@ -26,18 +30,22 @@ def test_every_role_is_listed_with_a_description_in_admin_ui():
     assert set(ROLE_LABELS) == set(ROLE_TOOLS)
     assert all(isinstance(text, str) and text.strip() for text in ROLE_LABELS.values())
     # The page reads the descriptions from the roles endpoint instead of keeping its own copy.
-    assert "'/roles'" in ADMIN_PAGE
-    assert "roles.labels" in ADMIN_PAGE
+    assert "'/roles'" in ADMIN_SCRIPT
+    assert "roles.labels" in ADMIN_SCRIPT
 
 
-def test_admin_page_stores_the_token_before_its_first_request():
-    # api() reads the token from sessionStorage, so sign-in must store it before calling the API.
-    script = ADMIN_PAGE[ADMIN_PAGE.index("const enter = async"):]
-    assert script.index("sessionStorage.setItem(TOKEN_KEY, tok)") < script.index("await api('/roles')")
+def test_admin_page_never_keeps_the_owner_token():
+    # The token is sent once to open a session in an HttpOnly cookie; no script storage holds it.
+    assert "sessionStorage.setItem" not in ADMIN_SCRIPT
+    assert re.findall(r"localStorage\.setItem\(([A-Z_]+)", ADMIN_SCRIPT) == ["THEME_KEY"]
+    assert "document.cookie" not in ADMIN_SCRIPT
+    script = ADMIN_SCRIPT[ADMIN_SCRIPT.index("const enter = async"):]
+    assert script.index("api('/session', { method: 'POST'") < script.index("await load()")
+    assert "'X-Odoo-MCP-Admin': '1'" in ADMIN_SCRIPT
     # The views read shared state from React contexts that App must provide.
-    assert "UIContext.Provider" in ADMIN_PAGE and "DataContext.Provider" in ADMIN_PAGE
+    assert "UIContext.Provider" in ADMIN_SCRIPT and "DataContext.Provider" in ADMIN_SCRIPT
     # MUI v5 has no AccordionContent; an undefined component breaks the users view.
-    assert "AccordionContent" not in ADMIN_PAGE
+    assert "AccordionContent" not in ADMIN_SCRIPT
 
 
 @pytest.fixture
@@ -90,11 +98,11 @@ async def test_roles_endpoint_returns_a_description_for_every_role(admin_client)
 
 
 def test_admin_page_follows_the_system_color_scheme_with_a_saved_override():
-    assert "useMediaQuery('(prefers-color-scheme: dark)'" in ADMIN_PAGE
-    assert "localStorage.setItem(THEME_KEY, next)" in ADMIN_PAGE
+    assert "useMediaQuery('(prefers-color-scheme: dark)'" in ADMIN_SCRIPT
+    assert "localStorage.setItem(THEME_KEY, next)" in ADMIN_SCRIPT
     assert '<meta name="color-scheme" content="light dark">' in ADMIN_PAGE
     # Colors outside the theme definition come from the palette, so both modes stay readable.
-    script = ADMIN_PAGE[ADMIN_PAGE.index("const tokenBoxSx"):]
+    script = ADMIN_SCRIPT[ADMIN_SCRIPT.index("const tokenBoxSx"):]
     assert re.findall(r"#[0-9a-fA-F]{6}", script) == ["#edf7ed"]
 
 
@@ -104,7 +112,10 @@ def test_admin_page_loads_nothing_from_other_origins():
         "/admin/static/react.production.min.js",
         "/admin/static/react-dom.production.min.js",
         "/admin/static/material-ui.production.min.js",
+        "/admin/static/admin.js",
     ]
+    # The only absolute URL in the script is the connection form's example value.
+    assert re.findall(r"https?://[^'\"\s]+", ADMIN_SCRIPT) == ["https://odoo.example.com"]
     for name in re.findall(r"/admin/static/([\w.-]+)", ADMIN_PAGE):
         assert name in ADMIN_ASSETS
     for name in ADMIN_ASSETS:
@@ -117,6 +128,19 @@ async def test_admin_page_is_served_with_a_same_origin_policy(admin_client):
     assert response.status_code == 200
     policy = response.headers["content-security-policy"]
     assert "default-src 'none'" in policy and "script-src 'self'" in policy and "frame-ancestors 'none'" in policy
+
+
+async def test_admin_page_runs_no_inline_script(admin_client):
+    # Every script is a file served by the MCP, so the policy can refuse inline scripts.
+    assert re.findall(r"<script(?![^>]*\bsrc=)", ADMIN_PAGE) == []
+    assert not re.search(r"\son[a-z]+\s*=", ADMIN_PAGE)
+    client, _ = admin_client
+    policy = (await client.get("/admin", headers={"Authorization": ""})).headers["content-security-policy"]
+    directives = {part.split()[0]: part.split()[1:] for part in policy.split("; ")}
+    assert directives["script-src"] == ["'self'"]
+    script = await client.get("/admin/static/admin.js", headers={"Authorization": ""})
+    assert script.status_code == 200 and script.headers["content-type"].startswith("text/javascript")
+    assert script.headers["cache-control"] == "no-cache"
 
 
 async def test_admin_static_assets_are_served_from_an_allowlist(admin_client):
@@ -243,3 +267,112 @@ async def test_connection_access_requires_an_administrator(admin_client):
     client, _ = admin_client
     response = await client.get("/admin/api/instances/demo/access", headers={"Authorization": "Bearer x"})
     assert response.status_code in (401, 403)
+
+
+OWNER_TOKEN = "owner-session-token-that-is-long-enough"
+SECOND_TOKEN = "second-admin-token-that-is-long-enough"
+PAGE_HEADER = {ADMIN_REQUEST_HEADER: "1"}
+
+
+@pytest.fixture
+async def session_client(tmp_path):
+    users = [MCPUser(name, hashlib.sha256(token.encode()).hexdigest(), frozenset({"administrator"}))
+             for name, token in (("owner", OWNER_TOKEN), ("second", SECOND_TOKEN))]
+    directory = UserDirectory(users, db_path=str(tmp_path / "users.sqlite3"), instance_names=["demo"])
+    app = Starlette(routes=create_admin_routes(directory))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        yield client, directory
+
+
+async def sign_in(client, token=OWNER_TOKEN):
+    response = await client.post("/admin/api/session", headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 200
+    return response
+
+
+async def test_sign_in_opens_an_httponly_strict_session_cookie(session_client):
+    client, _ = session_client
+    response = await sign_in(client)
+    assert response.json() == {"username": "owner", "expires_in": ADMIN_SESSION_SECONDS}
+    cookie = response.headers["set-cookie"].lower()
+    assert cookie.startswith(ADMIN_SESSION_COOKIE + "=")
+    assert OWNER_TOKEN not in response.text and OWNER_TOKEN.lower() not in cookie
+    for part in ("httponly", "samesite=strict", "path=/admin", f"max-age={ADMIN_SESSION_SECONDS}"):
+        assert part in cookie
+    assert (await client.get("/admin/api/session", headers=PAGE_HEADER)).json() == {"username": "owner"}
+    assert (await client.get("/admin/api/users", headers=PAGE_HEADER)).status_code == 200
+
+
+async def test_session_sign_in_needs_the_owner_token(session_client):
+    client, _ = session_client
+    assert (await client.post("/admin/api/session")).status_code == 401
+    assert (await client.post("/admin/api/session", headers={"Authorization": "Bearer wrong"})).status_code == 401
+    await sign_in(client)
+    # An open session cannot renew itself: only the token signs in.
+    assert (await client.post("/admin/api/session", headers=PAGE_HEADER)).status_code == 401
+
+
+async def test_session_cookie_needs_the_page_header(session_client):
+    client, _ = session_client
+    await sign_in(client)
+    for method, path in (("GET", "/admin/api/users"), ("POST", "/admin/api/users"),
+                         ("GET", "/admin/api/session"), ("DELETE", "/admin/api/session")):
+        response = await client.request(method, path, json={})
+        assert response.status_code == 403
+        assert response.json() == {"detail": "Missing admin request header"}
+    assert (await client.get("/admin/api/users", headers=PAGE_HEADER)).status_code == 200
+
+
+async def test_sign_out_ends_the_session(session_client):
+    client, _ = session_client
+    await sign_in(client)
+    cookie = client.cookies.get(ADMIN_SESSION_COOKIE)
+    response = await client.delete("/admin/api/session", headers=PAGE_HEADER)
+    assert response.status_code == 204
+    assert ADMIN_SESSION_COOKIE in response.headers["set-cookie"]
+    client.cookies.set(ADMIN_SESSION_COOKIE, cookie, domain="test", path="/admin")
+    assert (await client.get("/admin/api/users", headers=PAGE_HEADER)).status_code == 401
+
+
+@pytest.mark.parametrize("change", ["rotate", "revoke", "demote"])
+async def test_session_ends_when_its_user_changes(session_client, change):
+    client, directory = session_client
+    await sign_in(client)
+    if change == "rotate":
+        directory.rotate_token("owner")
+    elif change == "revoke":
+        directory.revoke_user("owner")
+    else:
+        directory.update_roles("owner", ["viewer"])
+    expected = 403 if change == "demote" else 401
+    assert (await client.get("/admin/api/users", headers=PAGE_HEADER)).status_code == expected
+    # The session was dropped, so restoring the role does not bring it back.
+    if change == "demote":
+        directory.update_roles("owner", ["administrator"])
+        assert (await client.get("/admin/api/users", headers=PAGE_HEADER)).status_code == 401
+
+
+async def test_bearer_header_still_authenticates_scripts(session_client):
+    client, _ = session_client
+    response = await client.get("/admin/api/users", headers={"Authorization": f"Bearer {SECOND_TOKEN}"})
+    assert response.status_code == 200
+    # A bearer header never falls back to the cookie, even a wrong one.
+    await sign_in(client)
+    response = await client.get("/admin/api/users", headers={"Authorization": "Bearer wrong", **PAGE_HEADER})
+    assert response.status_code == 401
+
+
+def test_admin_sessions_expire_and_are_capped():
+    now = [1000.0]
+    sessions = AdminSessions(lifetime=60, clock=lambda: now[0])
+    user = MCPUser("owner", "digest", frozenset({"administrator"}))
+    sid = sessions.create(user)
+    assert sessions.get(sid) == user and len(sid) >= 40
+    now[0] += 60
+    assert sessions.get(sid) is None
+    first = sessions.create(user)
+    for _ in range(MAX_ADMIN_SESSIONS):
+        now[0] += 1
+        sessions.create(user)
+    assert sessions.get(first) is None
+    assert len(sessions._sessions) == MAX_ADMIN_SESSIONS

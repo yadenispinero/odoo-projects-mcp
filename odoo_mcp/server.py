@@ -23,6 +23,7 @@ from .editorial import register_editorial_tools
 from .auth import BearerAuthMiddleware, UserDirectory, require_tool_access
 from .config import InstanceDirectory, OdooInstance, load_instances
 from .network import NetworkExposureError, check_network_exposure
+from .mail_content import check_template_content
 from .marked_text import MarkedTextError, convert_marked_text, pair_translation_terms
 from .odoo_api import OdooApiError, OdooJson2
 
@@ -1208,8 +1209,13 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                                   email_to: str | None = None, email_cc: str | None = None,
                                   reply_to: str | None = None, lang: str | None = None,
                                   auto_delete: bool | None = None, use_default_to: bool | None = None,
-                                  company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, int]:
-        """Create an active mail template for a selected Odoo model."""
+                                  company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, Any]:
+        """Create an active mail template for a selected Odoo model.
+
+        body_html must not contain scripts, frames, embedded objects, forms, event handlers or
+        javascript: URLs (error unsafe_content, nothing written). Returns template_id and
+        warnings: external images (possible tracking), dynamic expressions Odoo will evaluate,
+        and unescaped t-raw output, for a human to review before the template sends mail."""
         require_tool_access("create_mail_template", instance)
         if not name.strip(): raise ValueError("name must not be empty")
         if not subject.strip(): raise ValueError("subject must not be empty")
@@ -1221,10 +1227,11 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
             if value is not None: values[field] = value
         if auto_delete is not None: values["auto_delete"] = auto_delete
         if use_default_to is not None: values["use_default_to"] = use_default_to
+        warnings = check_template_content(values)
         api = target(instance, company)
         try:
             await api.read("ir.model", model_id, ["id"])
-            return {"template_id": await api.create("mail.template", values)}
+            return {"template_id": await api.create("mail.template", values), "warnings": warnings}
         finally:
             await api.close()
 
@@ -1236,8 +1243,10 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
                                    email_cc: str | None = None, reply_to: str | None = None,
                                    lang: str | None = None, auto_delete: bool | None = None,
                                    use_default_to: bool | None = None,
-                                   company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, bool]:
-        """Update supplied fields in the connection user's default language; use the translation tool for other languages."""
+                                   company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, Any]:
+        """Update supplied fields in the connection user's default language; use the translation tool for other languages.
+
+        Content checks and warnings are the same as create_mail_template."""
         require_tool_access("update_mail_template", instance)
         template_id = _positive_id(template_id, "template_id")
         values: dict[str, Any] = {}
@@ -1253,11 +1262,12 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         if auto_delete is not None: values["auto_delete"] = auto_delete
         if use_default_to is not None: values["use_default_to"] = use_default_to
         if not values: raise ValueError("Provide at least one mail template field to update")
+        warnings = check_template_content(values)
         api = target(instance, company)
         try:
             if model_id is not None: await api.read("ir.model", model_id, ["id"])
             await api.read("mail.template", template_id, ["id"])
-            return {"updated": await api.write("mail.template", template_id, values)}
+            return {"updated": await api.write("mail.template", template_id, values), "warnings": warnings}
         finally:
             await api.close()
 
@@ -1307,8 +1317,10 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
     async def update_mail_template_translation(instance: str, template_id: int, lang: str, ctx: Context,
                                                name: str | None = None, subject: str | None = None,
                                                body_html: str | None = None,
-                                               company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, bool]:
-        """Update only translated name, subject, or body_html in one active Odoo language."""
+                                               company: Annotated[str | None, Field(description="Exact Odoo company name. Required when multiple companies are available; omit only when exactly one is available.")] = None) -> dict[str, Any]:
+        """Update only translated name, subject, or body_html in one active Odoo language.
+
+        Content checks and warnings are the same as create_mail_template."""
         require_tool_access("update_mail_template_translation", instance)
         _validate_lang_code(lang)
         values = {field: value for field, value in (("name", name), ("subject", subject), ("body_html", body_html))
@@ -1316,13 +1328,15 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
         if not values: raise ValueError("Provide at least one translated field: name, subject, or body_html")
         if name is not None and not name.strip(): raise ValueError("translated name must not be empty")
         if subject is not None and not subject.strip(): raise ValueError("translated subject must not be empty")
+        warnings = check_template_content(values)
         api = target(instance, company)
         try:
             languages = await api.search_read("res.lang", [["code", "=", lang], ["active", "=", True]], ["code"], 1)
             if not languages: raise ValueError(f"Language {lang} is not installed or active in Odoo")
             template_id = _positive_id(template_id, "template_id")
             await api.read("mail.template", template_id, ["id"])
-            return {"updated": await api.write("mail.template", template_id, values, context={"lang": lang})}
+            return {"updated": await api.write("mail.template", template_id, values, context={"lang": lang}),
+                    "warnings": warnings}
         finally:
             await api.close()
 

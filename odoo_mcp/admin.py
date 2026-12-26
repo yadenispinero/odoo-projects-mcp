@@ -291,8 +291,8 @@ ADMIN_PAGE = r"""<!doctype html>
 
     const title = isEdit ? 'Edit instance' : 'Add an instance';
     const keyDisabled = clearKey && !editingActive;
-    return h(Paper, { elevation: 1, sx: { p: 3, mb: 3 } },
-      h(Typography, { variant: 'h6', sx: { mb: 2 } }, title),
+    return h(Paper, { elevation: 1, component: 'section', 'aria-label': title, sx: { p: 3 } },
+      h(Typography, { variant: 'h6', component: 'h2', sx: { mb: 2 } }, title),
       h(TextField, { label: 'Instance key', value: f.name, onChange: set('name'), required: !isEdit, disabled: isEdit, inputProps: { maxLength: 64, autoComplete: 'off' }, helperText: 'Letters, numbers, hyphens, or underscores; no spaces.', fullWidth: true, sx: { mb: 2 } }),
       h(TextField, { label: 'Odoo base URL (HTTPS)', placeholder: 'https://odoo.example.com', value: f.base_url, onChange: set('base_url'), required: true, fullWidth: true, sx: { mb: 2 } }),
       h(FormControl, { fullWidth: true, sx: { mb: 2 } },
@@ -308,12 +308,14 @@ ADMIN_PAGE = r"""<!doctype html>
         h('input', { type: 'checkbox', checked: clearKey, onChange: (e) => onClearChange(e.target.checked) }),
         h('span', null, 'Remove the saved API key')),
       testMsg ? h(Alert, { severity: testMsg.indexOf('Warning') >= 0 ? 'warning' : 'success', sx: { mb: 2 } }, testMsg) : null,
-      h(Button, { variant: 'contained', onClick: test, disabled: testDisabled || testing, sx: { mr: 1 } }, testing ? 'Testing…' : 'Test connection'),
-      h(Button, { variant: 'contained', onClick: save, disabled: testedKey === null || saving, sx: { mr: 1 } }, 'Save instance'),
-      isEdit ? h(Button, { variant: 'outlined', onClick: onCancel }, 'Cancel edit') : null);
+      // In the side panel the actions stay visible at the bottom while the fields scroll.
+      h(Box, { sx: { display: 'flex', flexWrap: 'wrap', gap: 1, position: { md: 'sticky' }, bottom: { md: 0 }, zIndex: 1, bgcolor: 'background.paper', pt: 1.5, pb: { md: 3 }, mb: { md: -3 }, borderTop: { md: '1px solid' }, borderColor: { md: 'divider' } } },
+        h(Button, { variant: 'contained', onClick: test, disabled: testDisabled || testing }, testing ? 'Testing…' : 'Test connection'),
+        h(Button, { variant: 'contained', onClick: save, disabled: testedKey === null || saving }, 'Save instance'),
+        isEdit ? h(Button, { variant: 'outlined', onClick: onCancel }, 'Cancel edit') : null));
   };
 
-  const InstanceRecordCard = ({ item, onEdit, onReload }) => {
+  const InstanceRecordCard = ({ item, selected, onEdit, onReload }) => {
     const { notify, confirm } = ReactW.useContext(UIContext);
     const [acc, setAcc] = ReactW.useState({ username: item.username || 'not known yet', warning: null });
     ReactW.useEffect(() => {
@@ -334,31 +336,54 @@ ADMIN_PAGE = r"""<!doctype html>
         notify(item.active ? 'Instance deactivated.' : 'Instance reactivated.', 'success');
       } catch (e) { notify(e.message, 'error'); }
     };
-    return h(Paper, { variant: 'outlined', sx: { p: 2, mb: 2 } },
-      h(Typography, { variant: 'h6' }, item.name + (item.active ? ' · active' : ' · inactive')),
-      h(Typography, { color: 'text.secondary' }, 'URL: ' + item.base_url),
-      h(Typography, { color: 'text.secondary' }, 'Database: ' + (item.database || 'not specified')),
-      h(Typography, { color: 'text.secondary' }, 'Connection mode: ' + item.api_type),
-      h(Typography, { color: 'text.secondary' }, 'API key: ' + (item.api_key_configured ? 'configured' : 'not configured')),
-      h(Typography, { color: 'text.secondary' }, 'Odoo user: ' + acc.username),
-      h(Typography, { color: 'text.secondary' }, item.company ? 'Company: restricted to ' + item.company : 'Companies: all enabled for the Odoo user'),
-      acc.warning ? h(Typography, { color: 'error' }, acc.warning) : null,
-      h(Button, { onClick: onEdit, variant: 'outlined', sx: { mr: 1 } }, 'Edit'),
-      h(Button, { onClick: toggle, color: item.active ? 'error' : 'primary' }, item.active ? 'Deactivate' : 'Reactivate'));
+    const detail = (label, value) => h(Typography, { variant: 'body2', color: 'text.secondary', sx: { overflowWrap: 'anywhere' } },
+      h('strong', { style: { fontWeight: 500 } }, label + ': '), value);
+    return h(Paper, {
+      variant: 'outlined', component: 'article', 'aria-current': selected ? 'true' : undefined,
+      sx: { p: 2, mb: 2, borderColor: selected ? 'primary.main' : undefined, boxShadow: selected ? (t) => '0 0 0 1px ' + t.palette.primary.main : 'none' },
+    },
+      h(Box, { sx: { display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', mb: 1 } },
+        h(Typography, { variant: 'h6', component: 'h3', sx: { overflowWrap: 'anywhere' } }, item.name),
+        h(Chip, { size: 'small', label: item.active ? 'active' : 'inactive', color: item.active ? 'success' : 'default', variant: 'outlined' }),
+        selected ? h(Chip, { size: 'small', label: 'editing', color: 'primary' }) : null),
+      detail('URL', item.base_url),
+      h(Box, { sx: { display: 'grid', gridTemplateColumns: { xs: '1fr', sm: '1fr 1fr' }, columnGap: 2 } },
+        detail('Database', item.database || 'not specified'),
+        detail('Connection mode', item.api_type),
+        detail('API key', item.api_key_configured ? 'configured' : 'not configured'),
+        detail('Odoo user', acc.username)),
+      detail(item.company ? 'Company' : 'Companies', item.company ? 'restricted to ' + item.company : 'all enabled for the Odoo user'),
+      acc.warning ? h(Typography, { variant: 'body2', color: 'error', sx: { mt: 0.5 } }, acc.warning) : null,
+      h(Box, { sx: { display: 'flex', flexWrap: 'wrap', gap: 1, mt: 1.5 } },
+        h(Button, { onClick: onEdit, variant: 'outlined', size: 'small', disabled: selected }, 'Edit'),
+        h(Button, { onClick: toggle, size: 'small', color: item.active ? 'error' : 'primary' }, item.active ? 'Deactivate' : 'Reactivate')));
   };
 
   const ConnectionsView = () => {
     const { refresh } = ReactW.useContext(UIContext);
     const { records, wildcardUsers } = ReactW.useContext(DataContext);
     const [editing, setEditing] = ReactW.useState(null);
+    const formRef = ReactW.useRef(null);
     const onReload = async () => { await refresh(); };
+    const edit = (name) => {
+      setEditing(name);
+      // On narrow screens the form sits above the list; bring it into view.
+      if (formRef.current && window.matchMedia('(max-width: 899.95px)').matches) {
+        formRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    };
     return h(ReactW.Fragment, null,
       h(Typography, { variant: 'h5', sx: { mb: 1 } }, 'Odoo connections'),
       h(Typography, { color: 'text.secondary', sx: { mb: 2 } }, 'Instance connections are stored outside the project source, in the private MCP data directory. API keys are never displayed after saving.'),
       wildcardUsers ? h(Alert, { severity: 'warning', sx: { mb: 2 } }, wildcardUsers + ' active user(s) have * access and will also gain access to any new instance. Review their scopes after adding one.') : null,
-      h(InstanceForm, { editingInstance: editing, onReload: onReload, onCancel: () => setEditing(null) }),
-      h(Typography, { variant: 'h6', sx: { mb: 1, mt: 3 } }, 'Configured instances'),
-      (records || []).map((item) => h(InstanceRecordCard, { key: item.name, item: item, onEdit: () => setEditing(item.name), onReload: onReload })));
+      // List-detail layout: the list on the left, the add/edit form beside it; stacked, form first, on narrow screens.
+      h(Box, { sx: { display: 'grid', gridTemplateColumns: { xs: 'minmax(0, 1fr)', md: 'minmax(0, 1fr) minmax(360px, 420px)' }, gap: 3, alignItems: 'start' } },
+        h(Box, { component: 'section', 'aria-labelledby': 'configured-instances', sx: { minWidth: 0, order: { xs: 2, md: 1 } } },
+          h(Typography, { id: 'configured-instances', variant: 'h6', component: 'h2', sx: { mb: 1 } }, 'Configured instances'),
+          (records || []).length === 0 ? h(Typography, { color: 'text.secondary' }, 'No configured Odoo instances yet.') : null,
+          (records || []).map((item) => h(InstanceRecordCard, { key: item.name, item: item, selected: item.name === editing, onEdit: () => edit(item.name), onReload: onReload }))),
+        h(Box, { ref: formRef, sx: { order: { xs: 1, md: 2 }, position: { md: 'sticky' }, top: { md: 16 }, maxHeight: { md: 'calc(100vh - 32px)' }, overflowY: { md: 'auto' }, scrollMarginTop: 16 } },
+          h(InstanceForm, { editingInstance: editing, onReload: onReload, onCancel: () => setEditing(null) }))));
   };
 
   const UserCard = ({ user, onReload }) => {

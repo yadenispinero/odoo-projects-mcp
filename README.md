@@ -6,7 +6,7 @@ An independently deployable MCP server that gives AI clients and workflow tools 
 
 ## The problem
 
-Business teams want to use AI assistants and automation with the project and website data already held in Odoo. Giving an AI client generic database or model access would be too broad. This service exposes named operations with explicit inputs and field allowlists, while Odoo's own permissions remain in force.
+Business teams want to use AI assistants and automation with the project, customer, support, purchasing, editorial, and website data already held in Odoo. Giving an AI client generic database or model access would be too broad. This service exposes named operations with explicit inputs and field allowlists, while Odoo's own permissions remain in force.
 
 ## Architecture
 
@@ -42,6 +42,7 @@ Business tools accept an optional exact `company` name. The server lists compani
 - Create and update projects and tasks with validated fields, including task assignees, planned hours (`allocated_hours`), priority (`priority`), parent task (`parent_id`, see [Subtasks](#subtasks-parent-task)), dependencies (`depend_on_ids`) and recurrence (see [Task dependencies and recurrence](#task-dependencies-and-recurrence)); move tasks between project stages and allowed states; archive and restore tasks and projects. `search_tasks` can drop the (often large) description field and return only overdue tasks; `get_task` and `search_tasks` report planned, effective and remaining hours alongside priority.
 - Read, create, update, and archive entries of the `xopgi_sam` information asset register and its categories (see below).
 - Search and read website pages, update page content, and publish or unpublish with separate tools.
+- Read and change page SEO metadata per language with `get_page_seo` and `update_page_seo`, which previews by default. See [Website page SEO](#website-page-seo).
 - Read and change the translatable text of a website page with `get_page_texts` and `update_page_texts`, without touching the page's design or structure. `get_page_texts` lists each translatable term with its source text and its value in each active language, plus best-effort context (the element tag and nearest heading) so the exact term can be identified. `update_page_texts` changes one or more terms by matching the current text exactly; inline tags, attributes and order are preserved and the whole edit is a single write. It never edits a published page. See [Website page text](#website-page-text).
 - List websites and blogs; search, read, create, and edit blog posts with explicit website targeting. `create_blog_post` and `update_blog_post` write in the Odoo connection user's language, which must be the website's primary language. To translate a post, create it in the primary language, call `get_blog_post_translation_terms`, then send the returned term map as `content_terms` to `set_blog_post_translation`; this updates HTML terms without replacing the primary content. Editors can attach public cover images; schedulers can set a future publication time. Blog creation always starts unpublished, and publish/unpublish use separate tools and roles.
 - `create_blog_post` and `update_blog_post` accept `content_format`: `html` (default, content stored as given) or `marked_text`. `set_blog_post_translation` accepts `content_marked_text` as an alternative to `content_terms`. See [Marked text format](#marked-text-format).
@@ -50,6 +51,10 @@ Business tools accept an optional exact `company` name. The server lists compani
 - `create_blog_post` and `update_blog_post` accept an optional `lang` (Odoo code such as `en_US`). It must be the website's primary language, otherwise the call fails without writing; the post is then written in that language whatever the Odoo user's language is. Clients use it to check that their original text is in the language Odoo expects before adding translations.
 - Until its scheduled date, Odoo hides a post only from the blog list; its URL, `/feed`, and `/sitemap.xml` already show it.
 - Scheduling also sends Odoo's new-post notification to blog followers immediately.
+- Authenticate MCP users with bearer tokens and grant permissions through named roles.
+- Manage Odoo connections, users, roles, token rotation, and revocation in a local admin page.
+- List Odoo companies available to the technical user and apply an explicit company context to business tools.
+- Connect to Odoo 19+ through JSON-2 or Odoo 15/18 through XML-RPC over HTTPS.
 
 ## Task estimation (hours and priority)
 
@@ -60,7 +65,7 @@ Tasks carry the planning figures from the estimation method: `allocated_hours` (
   - `priority`: the selection key the instance offers, as text or an integer (`2` is stored as `"2"`). Odoo 18 and earlier have `"0"` (normal) and `"1"` (starred); Odoo 19 has `"0"` low, `"1"` medium, `"2"` high and `"3"` urgent. The value is checked against the instance's own selection before writing, and anything else is rejected with an error listing the valid keys and their labels, without writing anything.
 - `get_task` and `search_tasks` return `priority` plus a `priority_label` with Odoo's label for that priority (Odoo 19: `"0"` → "Low priority", `"1"` → "Medium priority", `"2"` → "High priority", `"3"` → "Urgent"), and the estimation hours that exist on this Odoo instance (`allocated_hours`, and `effective_hours`/`remaining_hours` when the Timesheets app provides them). Requesting a missing hour field would make Odoo error, so the tools include only the ones that are present.
 - `search_tasks` has two extra options:
-  - `include_description` (default `true`): set it `false` to omit the description from every row. Descriptions are the main reason a large project (e.g. project 38 with 45 tasks) returns ~160K characters, so this keeps big listings inside the response size.
+  - `include_description` (default `true`): set it `false` to omit the description from every row. Descriptions are the main reason a large project (a few dozen tasks) can return well over 100K characters, so this keeps big listings inside the response size.
   - `overdue_only` (default `false`): returns only tasks with a `date_deadline` before today whose state is not `1_done` and not `1_canceled`.
 - `allocated_hours` comes with the Project app from Odoo 17 on. Odoo 16 and earlier name it `planned_hours`, which these tools do not write: there `create_task`/`update_task` raise a clear error explaining the field is missing instead of failing silently. `effective_hours` and `remaining_hours` need the Timesheets app.
 
@@ -116,11 +121,6 @@ Website pages carry translatable SEO metadata (the `website.seo.metadata` mixin:
 
 **Use these tools, not `update_page_content`, for SEO metadata.** `update_page_content` replaces whole fields and is meant for entire field values, not for the translatable SEO text. To change SEO metadata, use `get_page_seo` to see the current per-language values, then `update_page_seo` with matching `old_value`s.
 
-- Authenticate MCP users with bearer tokens and grant permissions through named roles.
-- Manage Odoo connections, users, roles, token rotation, and revocation in a local admin page.
-- List Odoo companies available to the technical user and apply an explicit company context to business tools.
-- Connect to Odoo 19+ through JSON-2 or Odoo 15/18 through XML-RPC over HTTPS.
-
 Support-ticket tools target the `helpdesk.ticket` model and require a Helpdesk module that provides that model on the Odoo database, plus appropriate Odoo access rights for the technical user. Helpdesk is not part of every Odoo Community installation; availability depends on the installed edition/modules.
 
 Helpdesk team and stage tools detect the models related to `helpdesk.ticket`, supporting both Enterprise (`helpdesk.team`, `helpdesk.stage`) and OCA Helpdesk (`helpdesk.ticket.team`, `helpdesk.ticket.stage`). Team descriptions may be shown on public ticket-submission forms. OCA stages have a separate `closed` flag; `fold` only folds the board column. Enterprise uses `fold` for its closed-stage behavior, so the `closed` input maps to `fold` there. A stage email template sends automatically when a ticket enters that stage.
@@ -143,7 +143,7 @@ The content generator saves long-form posts to a Google Doc as marked text, whic
 
 Before converting, trailing spaces, repeated blank lines, and the Google Docs escapes `\_ \# \* \[ \]` are cleaned, and `&`, `<` and `>` are escaped. The output has no classes or styles, and no content is added or removed: hashtags, calls to action, and similar decisions belong to the generator or the reviewer.
 
-For a translation, pass the translated marked text with the same structure as the primary-language text as `content_marked_text`. Its blocks are paired by position with the post's Odoo translation terms. Odoo translates each link separately from the text before and after it (bold and italics stay inside the term), so each block must also keep the same links. A marked-text link's text is its URL, so a source link with descriptive text, such as «CEPAL press release», is translated with the URL; use `content_terms` to translate such link texts. If the number or type of blocks or links differs, or the post contains terms outside its text blocks, the call fails without writing anything; use `content_terms` for such posts. A translated H1 line becomes that language's `name` unless `name` is passed.
+For a translation, pass the translated marked text with the same structure as the primary-language text as `content_marked_text`. Its blocks are paired by position with the post's Odoo translation terms. Odoo translates each link separately from the text before and after it (bold and italics stay inside the term), so each block must also keep the same links. A marked-text link's text is its URL, so a source link with descriptive text, such as «the agency's press release», is translated with the URL; use `content_terms` to translate such link texts. If the number or type of blocks or links differs, or the post contains terms outside its text blocks, the call fails without writing anything; use `content_terms` for such posts. A translated H1 line becomes that language's `name` unless `name` is passed.
 
 ## Security model and current limits
 
@@ -156,7 +156,7 @@ For a translation, pass the translated marked text with the same structure as th
 - The admin page can add, edit, test, deactivate, and reactivate Odoo targets. API keys are kept in `mcp-state/odoo-instances.json` outside the source tree with restrictive file permissions; they are not encrypted by the application.
 - Tokens are static bearer tokens. There is no OAuth/OIDC flow, rate limiting, or production audit trail yet.
 - The same configured Odoo technical account is used for calls to a target, so Odoo does not attribute each MCP action to a distinct human user.
-- The admin page is intended for local use. Remote use requires a deliberate identity, HTTPS, session, and deployment security design.
+- The admin page is intended for local use. It loads no third-party resources, runs no inline scripts under its content security policy, and trades the owner token once for an `HttpOnly`, `SameSite=Strict` session cookie that lasts eight hours, so no script in the page can read the token. Remote use requires a deliberate identity, HTTPS, session, and deployment security design.
 - No GDPR, AI Act, NIS2, or other compliance certification or conclusion is claimed. Applicability and controls depend on the deployment, data, purpose, and parties involved.
 
 See [Architecture](docs/ARCHITECTURE.md), [Threat model](docs/THREAT_MODEL.md), and [Data protection notes](docs/DATA_PROTECTION.md) for assumptions and open work.
@@ -182,7 +182,7 @@ Requirements: Docker Compose and an Odoo instance with an enabled external API.
    docker compose up -d --build
    ```
 
-The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. Setting `MCP_BIND=0.0.0.0` publishes `/mcp` to the local network over plain HTTP, so bearer tokens are not encrypted; do this only on a trusted network that is not reachable from the internet. The configured `owner` token is used to sign in. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo connections** tab; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
+The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. Setting `MCP_BIND=0.0.0.0` publishes `/mcp` to the local network over plain HTTP, so bearer tokens are not encrypted; do this only on a trusted network that is not reachable from the internet. The configured `owner` token is used to sign in; the page exchanges it for a session cookie and does not keep it. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo connections** tab; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
 
 Choose **JSON-2** for Odoo 19+ or **XML-RPC** for Odoo 15/18 connections in the admin page. XML-RPC needs the database name, Odoo username/login, and an API key (used as the API password); JSON-2 uses an API key and an optional database name. External API availability can depend on the Odoo hosting plan. Odoo 19 introduced JSON-2; Odoo 15 and 18 use the XML-RPC integration path here.
 
@@ -194,7 +194,7 @@ To keep configuration outside the repository, set `MCP_CONNECTIONS_DIR` in the i
 
 | Role | Tools |
 | --- | --- |
-| `viewer` | Connection check and project, task, support ticket, and page search/read; read page text; archived records can be included in searches |
+| `viewer` | Connection check and company list; project, task, support ticket (with messages), CRM opportunity, and page search/read; Discuss channel search and messages; Helpdesk team, Helpdesk stage, and CRM stage lists; read page text and SEO; archived records can be included in searches |
 | `task_editor` | Create and update tasks; list project stages and change task stage/state |
 | `task_archiver` | Archive and restore tasks |
 | `support_ticket_editor` | Update ticket subject, description, priority, team, stage, and assignee; `clear_assignee` removes the assignee |
@@ -213,7 +213,7 @@ To keep configuration outside the repository, set `MCP_CONNECTIONS_DIR` in the i
 | `editorial_status_editor` | `editorial_viewer` tools plus setting a caller-selected variant to ready, written, waiting for media or translation, discarded, or draft; approval is unavailable |
 | `editorial_publisher` | `editorial_viewer` tools plus marking caller-selected variants uploaded or errored and recording/updating a variant's published URL, platform post ID, and publication time |
 | `project_manager` | Search, read, create, update, archive, and restore projects; list task stages |
-| `website_editor` | Edit page content and page text |
+| `website_editor` | Edit page content, page text, and page SEO metadata |
 | `publisher` | Publish and unpublish pages |
 | `blog_editor` | List websites and blogs; rename blogs per language; search, read, create, edit, and translate blog posts |
 | `blog_publisher` | List websites and blogs; search, read, publish, and unpublish blog posts |
@@ -242,7 +242,12 @@ docker build -f Dockerfile.test -t odoo-projects-mcp-test .
 docker run --rm odoo-projects-mcp-test
 ```
 
-An opt-in, read-only version probe is available by setting `ODOO_TEST_BASE_URL` for the test container. It checks `/web/version`; it does not validate authenticated reads, writes, or tenant isolation. These are documented validation gaps.
+Or locally with `pytest`, which runs only `tests/` and needs no Odoo instance.
+
+Two opt-in live checks are skipped by default:
+
+- Setting `ODOO_TEST_BASE_URL` enables a read-only version probe of `/web/version`. It does not validate authenticated reads, writes, or tenant isolation.
+- Setting `ODOO_MCP_LIVE=1` runs the information asset tests in `tests/test_assets_live.py` against a disposable database (see the file for its variables). They write records, so never point them at a real database.
 
 ## Deployment (important)
 
@@ -258,7 +263,7 @@ cd /path/to/odoo-projects-mcp && docker compose up -d --build
 
 ## Project status
 
-The prototype has been exercised against an Odoo 19 Community test instance. The authenticated Odoo operations, multi-instance isolation, remote identity, audit retention, and production deployment controls still need a repeatable verification plan before production use.
+The prototype has been exercised against Odoo 19 test instances, and the information asset tools against disposable demo databases over JSON-2 and XML-RPC. Most other authenticated Odoo operations, multi-instance isolation, remote identity, audit retention, and production deployment controls still need a repeatable verification plan before production use. See the [case study](docs/CASE_STUDY.md) for what has been verified and the [HTTP clients guide](docs/MCP_HTTP_CLIENTS.md) for n8n and Apps Script examples.
 
 The project scope and decisions are in [CLAUDE.md](CLAUDE.md). The next engineering priorities are repeatable authorization checks, security/audit controls, and automated CI checks.
 

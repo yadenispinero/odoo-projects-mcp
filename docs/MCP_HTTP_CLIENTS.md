@@ -28,6 +28,10 @@ curl --fail-with-body --silent --show-error "$MCP_URL" \
 
 The response body is a JSON-RPC envelope. A successful tool result is in `result`; tool-level failures set `result.isError` to `true`.
 
+Permission and company failures start their message with a stable code that a workflow can branch on: `MCP_PERMISSION_DENIED` (the MCP user lacks the role or instance: fix it on the admin page), `ODOO_PERMISSION_DENIED` (the connection's Odoo user lacks the right: fix it in Odoo), or `MCP_COMPANY_RESTRICTED` (the connection is limited to another company). A missing or invalid bearer token returns HTTP 401 before any tool runs.
+
+Call the MCP port. The admin page has its own port, which serves only `/admin`; `/mcp` returns 404 there.
+
 ## Google Apps Script: `UrlFetchApp`
 
 Store the MCP URL and bearer token in Script Properties. This function makes one POST and returns the MCP `result` object.

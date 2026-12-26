@@ -25,7 +25,7 @@ The MCP service can read and modify project names, task descriptions, assignment
 - A connection can be restricted to one Odoo company, so its tools cannot reach the others through the MCP.
 - Odoo permissions and record rules remain active.
 - Tokens and Odoo API keys are intended to remain server-side. API keys are never returned to the browser after saving.
-- The local admin page loads no third-party resources (scripts and fonts are served by the MCP itself), so opening it sends no visitor data to external providers. The owner token stays in the browser tab's session storage; only the light/dark preference is kept in local storage.
+- The local admin page loads no third-party resources (scripts and fonts are served by the MCP itself), so opening it sends no visitor data to external providers. The page sends the owner token once to open a session and does not keep it: the session is an `HttpOnly`, `SameSite=Strict` cookie scoped to `/admin`, held only in the service's memory and ended after 8 hours, on sign-out, or on restart. Only the light/dark preference is kept in local storage.
 - Connection tests show the administrator the Odoo user and the names of the companies it can access; the page does not keep them.
 - The prototype does not define a general-purpose audit retention policy or AI-provider policy.
 

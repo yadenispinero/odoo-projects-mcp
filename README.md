@@ -1,6 +1,6 @@
 # Odoo Projects MCP
 
-An independently deployable MCP server that gives AI clients and workflow tools a narrow, role-controlled interface to Odoo projects, tasks, Discuss channels, CRM opportunities, contacts and companies, support tickets, purchase orders, vendor bills, website pages, and blog posts.
+An independently deployable MCP server that gives AI clients and workflow tools a narrow, role-controlled interface to Odoo projects, tasks, Discuss channels, CRM opportunities, contacts and companies, mail templates and follow-up activities, support tickets, purchase orders, vendor bills, the information asset register, Editorial Desk publications, website pages, and blog posts.
 
 > **Portfolio project:** demonstrates integration planning, API discovery, scoped tool design, role-based access, Docker deployment, and security trade-off documentation. It is a prototype and has not been independently audited or certified for regulatory compliance.
 
@@ -14,12 +14,13 @@ Business teams want to use AI assistants and automation with the project and web
 flowchart LR
   AI[AI client] -->|Streamable HTTP + bearer token| MCP[MCP server]
   WF[Workflow client] -->|Streamable HTTP + bearer token| MCP
-  MCP -->|Named tools, role checks| ODOO[Selected Odoo instance]
-  MCP -->|Odoo JSON-2 over HTTPS| ODOO
-  ADMIN[Local access admin page] -->|Admin role required| USERS[(SQLite user directory)]
+  MCP -->|Named tools, role and instance checks| ODOO[Selected Odoo instance]
+  MCP -->|JSON-2 for Odoo 19+, XML-RPC for Odoo 15/18, over HTTPS| ODOO
+  ADMIN[Local admin page on a loopback port] -->|Admin role required| USERS[(SQLite users and token digests)]
+  ADMIN -->|Admin role required| CONN[(Private Odoo connection store)]
 ```
 
-The operator selects a configured Odoo instance on each tool call. The server does not expose arbitrary SQL or a generic model-call tool. Odoo API credentials stay on the server.
+The operator selects a configured Odoo instance on each tool call. The server does not expose arbitrary SQL or a generic model-call tool. Odoo API credentials stay on the server. See [Architecture](docs/ARCHITECTURE.md) for components, trust boundaries, and the tool contract.
 
 Business tools accept an optional exact `company` name. The server lists companies available to the configured Odoo user through `list_companies`, selects the sole available company automatically, and requires an explicit choice when the user can access more than one. It scopes calls through Odoo's `allowed_company_ids` context. Company-independent shared records may still be visible according to Odoo's own rules.
 
@@ -181,7 +182,7 @@ Requirements: Docker Compose and an Odoo instance with an enabled external API.
    docker compose up -d --build
    ```
 
-The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. Setting `MCP_BIND=0.0.0.0` publishes `/mcp` to the local network over plain HTTP, so bearer tokens are not encrypted; do this only on a trusted network that is not reachable from the internet. The configured `owner` token is used to sign in. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo instances** section; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
+The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. Setting `MCP_BIND=0.0.0.0` publishes `/mcp` to the local network over plain HTTP, so bearer tokens are not encrypted; do this only on a trusted network that is not reachable from the internet. The configured `owner` token is used to sign in. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo connections** tab; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
 
 Choose **JSON-2** for Odoo 19+ or **XML-RPC** for Odoo 15/18 connections in the admin page. XML-RPC needs the database name, Odoo username/login, and an API key (used as the API password); JSON-2 uses an API key and an optional database name. External API availability can depend on the Odoo hosting plan. Odoo 19 introduced JSON-2; Odoo 15 and 18 use the XML-RPC integration path here.
 

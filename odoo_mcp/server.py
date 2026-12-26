@@ -3,10 +3,12 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import logging
 import math
 import os
 import re
 import socket
+import sys
 from datetime import date, datetime, timedelta, timezone
 from typing import Annotated, Any
 from urllib.parse import urljoin
@@ -20,6 +22,7 @@ from .assets import register_asset_tools
 from .editorial import register_editorial_tools
 from .auth import BearerAuthMiddleware, UserDirectory, require_tool_access
 from .config import InstanceDirectory, OdooInstance, load_instances
+from .network import NetworkExposureError, check_network_exposure
 from .marked_text import MarkedTextError, convert_marked_text, pair_translation_terms
 from .odoo_api import OdooApiError, OdooJson2
 
@@ -3204,6 +3207,13 @@ def create_server(instances: dict[str, OdooInstance] | None = None,
 def main() -> None:
     import uvicorn
 
+    # Fail before loading anything if tokens or the admin page would leave this host unencrypted.
+    try:
+        warning = check_network_exposure(os.environ)
+    except NetworkExposureError as exc:
+        sys.exit(f"Refusing to start: {exc}")
+    if warning:
+        logging.getLogger(__name__).warning(warning)
     source_instances = load_instances()
     instance_directory = InstanceDirectory(
         os.getenv("ODOO_INSTANCES_STORE", "/data/odoo-instances.json"), source_instances

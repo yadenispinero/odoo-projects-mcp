@@ -1,10 +1,13 @@
 import hashlib
+import re
 
 import httpx
 import pytest
 from starlette.applications import Starlette
 
-from odoo_mcp.admin import ADMIN_PAGE, ROLE_GROUPS, ROLE_LABELS, create_admin_routes
+from odoo_mcp.admin import (
+    ADMIN_ASSETS, ADMIN_PAGE, ADMIN_STATIC_DIR, ROLE_GROUPS, ROLE_LABELS, create_admin_routes,
+)
 from odoo_mcp.auth import ROLE_TOOLS, MCPUser, UserDirectory
 from odoo_mcp.config import InstanceDirectory, OdooInstance
 from odoo_mcp.odoo_api import OdooApiError
@@ -23,7 +26,18 @@ def test_every_role_is_listed_with_a_description_in_admin_ui():
     assert set(ROLE_LABELS) == set(ROLE_TOOLS)
     assert all(isinstance(text, str) and text.strip() for text in ROLE_LABELS.values())
     # The page reads the descriptions from the roles endpoint instead of keeping its own copy.
-    assert "labels = data.labels" in ADMIN_PAGE
+    assert "'/roles'" in ADMIN_PAGE
+    assert "roles.labels" in ADMIN_PAGE
+
+
+def test_admin_page_stores_the_token_before_its_first_request():
+    # api() reads the token from sessionStorage, so sign-in must store it before calling the API.
+    script = ADMIN_PAGE[ADMIN_PAGE.index("const enter = async"):]
+    assert script.index("sessionStorage.setItem(TOKEN_KEY, tok)") < script.index("await api('/roles')")
+    # The views read shared state from React contexts that App must provide.
+    assert "UIContext.Provider" in ADMIN_PAGE and "DataContext.Provider" in ADMIN_PAGE
+    # MUI v5 has no AccordionContent; an undefined component breaks the users view.
+    assert "AccordionContent" not in ADMIN_PAGE
 
 
 @pytest.fixture
@@ -73,6 +87,38 @@ async def test_roles_endpoint_returns_a_description_for_every_role(admin_client)
     assert {"asset_viewer", "editorial_publisher", "activity_editor"} <= roles
     assert set(data["labels"]) == roles
     assert data["labels"]["editorial_viewer"] == ROLE_LABELS["editorial_viewer"]
+
+
+def test_admin_page_loads_nothing_from_other_origins():
+    assert "https://" not in ADMIN_PAGE.split("<body>")[0]
+    assert re.findall(r'src="([^"]+)"', ADMIN_PAGE) == [
+        "/admin/static/react.production.min.js",
+        "/admin/static/react-dom.production.min.js",
+        "/admin/static/material-ui.production.min.js",
+    ]
+    for name in re.findall(r"/admin/static/([\w.-]+)", ADMIN_PAGE):
+        assert name in ADMIN_ASSETS
+    for name in ADMIN_ASSETS:
+        assert (ADMIN_STATIC_DIR / name).is_file()
+
+
+async def test_admin_page_is_served_with_a_same_origin_policy(admin_client):
+    client, _ = admin_client
+    response = await client.get("/admin", headers={"Authorization": ""})
+    assert response.status_code == 200
+    policy = response.headers["content-security-policy"]
+    assert "default-src 'none'" in policy and "script-src 'self'" in policy and "frame-ancestors 'none'" in policy
+
+
+async def test_admin_static_assets_are_served_from_an_allowlist(admin_client):
+    client, _ = admin_client
+    response = await client.get("/admin/static/react.production.min.js", headers={"Authorization": ""})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/javascript")
+    font = await client.get("/admin/static/roboto-latin-400-normal.woff2")
+    assert font.status_code == 200 and font.headers["content-type"] == "font/woff2"
+    for name in ("README.md", "LICENSE-react.txt", "..%2Fadmin.py", "missing.js"):
+        assert (await client.get("/admin/static/" + name)).status_code == 404
 
 
 async def test_create_instance_requires_successful_authenticated_read(admin_client):

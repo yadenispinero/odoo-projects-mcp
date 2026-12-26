@@ -21,3 +21,6 @@ testpaths = ["tests"]
 
 [tool.setuptools.packages.find]
 include = ["odoo_mcp*"]
+
+[tool.setuptools.package-data]
+odoo_mcp = ["static/admin/*"]

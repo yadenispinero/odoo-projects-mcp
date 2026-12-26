@@ -72,6 +72,7 @@ ADMIN_PAGE = r"""<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>Odoo MCP · Administration</title>
   <style>
     @font-face { font-family: 'Roboto'; font-style: normal; font-display: swap; font-weight: 300; src: url('/admin/static/roboto-latin-300-normal.woff2') format('woff2'); }
@@ -89,18 +90,24 @@ ADMIN_PAGE = r"""<!doctype html>
   <script>
 (() => {
   const TOKEN_KEY = 'odoo-mcp-admin-token';
-  const { ThemeProvider, createTheme, CssBaseline, Box, AppBar, Toolbar, Tabs, Tab, Typography, Button, Paper, Divider, List, ListItem, ListItemIcon, ListItemText, Checkbox, Snackbar, Alert, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions, TextField, FormControl, InputLabel, Select, MenuItem, Accordion, AccordionSummary, AccordionDetails, Chip } = window.MaterialUI;
+  const { ThemeProvider, createTheme, CssBaseline, Box, AppBar, Toolbar, Tabs, Tab, Typography, Button, Paper, Divider, List, ListItem, ListItemIcon, ListItemText, Checkbox, Snackbar, Alert, Dialog, DialogTitle, DialogContent, DialogContentText, DialogActions, TextField, FormControl, InputLabel, Select, MenuItem, Accordion, AccordionSummary, AccordionDetails, Chip, useMediaQuery } = window.MaterialUI;
   const ReactW = window.React;
   const React = ReactW;
   const h = ReactW.createElement;
   const UIContext = ReactW.createContext(null);
   const DataContext = ReactW.createContext(null);
 
-  const theme = createTheme({
-    palette: { mode: 'light', primary: { main: '#185abd' }, secondary: { main: '#566273' }, background: { default: '#f3f5f8' } },
+  const THEME_KEY = 'odoo-mcp-admin-theme';
+  // Light keeps the original palette; dark uses lighter accents so they keep their contrast on dark surfaces.
+  const makeTheme = (mode) => createTheme({
+    palette: mode === 'dark'
+      ? { mode, primary: { main: '#8ab4f8' }, secondary: { main: '#aab4c3' }, background: { default: '#0f141a', paper: '#171d25' } }
+      : { mode, primary: { main: '#185abd' }, secondary: { main: '#566273' }, background: { default: '#f3f5f8' } },
     shape: { borderRadius: 8 },
     typography: { fontFamily: 'Roboto, system-ui, sans-serif' },
   });
+  // Shown token: a soft success surface in either mode.
+  const tokenBoxSx = { bgcolor: (t) => t.palette.mode === 'dark' ? 'rgba(102, 187, 106, 0.14)' : '#edf7ed', border: '1px solid', borderColor: 'success.main', borderRadius: 1 };
 
   const api = async (path, options = {}) => {
     const token = sessionStorage.getItem(TOKEN_KEY) || '';
@@ -113,7 +120,8 @@ ADMIN_PAGE = r"""<!doctype html>
     return data;
   };
 
-  const choiceStyle = { display: 'flex', gap: 9, alignItems: 'flex-start', padding: 10, margin: 0, border: '1px solid #d8dee8', borderRadius: 7, background: '#fbfcfe', fontWeight: 400 };
+  const choiceSx = { display: 'flex', gap: '9px', alignItems: 'flex-start', p: '10px', m: 0, border: '1px solid', borderColor: 'divider', borderRadius: '7px', bgcolor: 'background.default', fontWeight: 400, cursor: 'pointer' };
+  const choiceNoteSx = { display: 'block', color: 'text.secondary' };
 
   const RoleGrid = ({ chosen, onToggle }) => {
     const { groups, labels } = ReactW.useContext(DataContext);
@@ -132,8 +140,9 @@ ADMIN_PAGE = r"""<!doctype html>
                 borderRadius: 1, my: 0.5,
                 borderLeft: (checked ? '3px solid' : '3px solid transparent'),
                 borderLeftColor: 'primary.main',
-                bgcolor: checked ? 'primary.main' : 'transparent',
-                color: checked ? 'primary.contrastText' : 'inherit',
+                // Dark mode tints the selected row instead of filling it with the bright accent.
+                bgcolor: checked ? ((t) => t.palette.mode === 'dark' ? 'rgba(138, 180, 248, 0.18)' : t.palette.primary.main) : 'transparent',
+                color: checked ? ((t) => t.palette.mode === 'dark' ? t.palette.text.primary : t.palette.primary.contrastText) : 'inherit',
               },
             },
               h(ListItemIcon, { sx: { minWidth: 36 } },
@@ -156,19 +165,19 @@ ADMIN_PAGE = r"""<!doctype html>
     const names = Array.from(new Set([...(instances || []), ...selected.filter((s) => s !== '*')]));
     const specific = names.filter((n) => n !== '*');
     return h('div', { style: { display: 'grid', gap: 8, margin: '8px 0 14px' } },
-      h('label', { style: choiceStyle },
+      h(Box, { component: 'label', sx: choiceSx },
         h('input', { type: 'checkbox', checked: selected.includes('*'), onChange: (e) => onChange(e.target.checked ? ['*'] : selected.filter((s) => s !== '*')) }),
-        h('span', null, h('strong', null, 'All instances'), h('small', { style: { display: 'block', color: '#596579' } }, 'Includes current and future connections'))),
+        h('span', null, h('strong', null, 'All instances'), h(Box, { component: 'small', sx: choiceNoteSx }, 'Includes current and future connections'))),
       specific.length === 0 ? h(Typography, { color: 'text.secondary' }, 'No configured Odoo instances yet.') : null,
       specific.map((n) => {
         const rec = records.find((r) => r.name === n);
         const availability = rec ? (rec.active ? 'Active' : 'Inactive · ' + rec.base_url) : 'Not currently configured';
-        return h('label', { key: n, style: choiceStyle },
+        return h(Box, { component: 'label', key: n, sx: choiceSx },
           h('input', { type: 'checkbox', checked: selected.includes(n), onChange: (e) => {
             if (e.target.checked) onChange(selected.filter((s) => s !== '*').concat(n));
             else onChange(selected.filter((s) => s !== n));
           } }),
-          h('span', null, n, h('small', { style: { display: 'block', color: '#596579' } }, availability)));
+          h('span', null, n, h(Box, { component: 'small', sx: choiceNoteSx }, availability)));
       }));
   };
 
@@ -427,7 +436,7 @@ ADMIN_PAGE = r"""<!doctype html>
       h(Divider, { sx: { my: 2 } }),
       h(Button, { variant: 'outlined', onClick: rotate, color: 'secondary', sx: { mr: 1 } }, 'Rotate token'),
       h(Button, { variant: 'outlined', onClick: revoke, color: 'error' }, 'Revoke access'),
-      tokens.map((t) => h(Typography, { key: t, sx: { mt: 2, wordBreak: 'break-all', bgcolor: '#edf7ed', border: '1px solid #9bc99b', borderRadius: 1, p: 2 } }, 'Copy now; it will not be shown again. ' + t)));
+      tokens.map((t) => h(Typography, { key: t, sx: { ...tokenBoxSx, mt: 2, wordBreak: 'break-all', p: 2 } }, 'Copy now; it will not be shown again. ' + t)));
   };
 
   const UsersView = () => {
@@ -469,7 +478,7 @@ ADMIN_PAGE = r"""<!doctype html>
           h(Typography, { variant: 'subtitle1', sx: { mt: 2 } }, 'Roles and functions'),
           h(RoleGrid, { chosen: chosenRoles, onToggle: (role) => setChosenRoles((rs) => rs.includes(role) ? rs.filter((r) => r !== role) : [...rs, role]) }),
           h(Button, { variant: 'contained', onClick: create }, 'Create user and generate token'),
-          tokenResult ? h(Box, { sx: { mt: 2, p: 2, bgcolor: '#edf7ed', border: '1px solid #9bc99b', borderRadius: 1 } },
+          tokenResult ? h(Box, { sx: { ...tokenBoxSx, mt: 2, p: 2 } },
             h(Typography, null, 'Copy this token now. It will not be shown again.'),
             h(Typography, { sx: { mt: 1, mb: 1, wordBreak: 'break-all' } }, tokenResult.token),
             h(Button, { size: 'small', onClick: copyToken }, 'Copy token')) : null)),
@@ -480,11 +489,16 @@ ADMIN_PAGE = r"""<!doctype html>
         h(AccordionDetails, null, (revoked).map((u) => h(Typography, { key: u.username }, u.username)))) : null);
   };
 
-  const Main = ({ data, view, setView, signOut }) =>
+  const ThemeToggle = ({ mode, onToggle, color }) =>
+    h(Button, { color: color || 'inherit', onClick: onToggle, 'aria-pressed': mode === 'dark' },
+      mode === 'dark' ? 'Light mode' : 'Dark mode');
+
+  const Main = ({ data, view, setView, signOut, themeToggle }) =>
     h(ReactW.Fragment, null,
       h(AppBar, { position: 'static', color: 'primary' },
-        h(Toolbar, { sx: { gap: 2 } },
-          h(Typography, { variant: 'h6', sx: { flexGrow: 1 } }, 'Odoo MCP administration'),
+        h(Toolbar, { sx: { gap: 1, flexWrap: 'wrap' } },
+          h(Typography, { variant: 'h6', component: 'h1', sx: { flexGrow: 1 } }, 'Odoo MCP administration'),
+          themeToggle,
           h(Button, { color: 'inherit', onClick: signOut }, 'Sign out'))),
       h(Tabs, { value: view, onChange: (e, v) => v && setView(v) },
         h(Tab, { label: 'Odoo connections', value: 'connections' }),
@@ -498,6 +512,15 @@ ADMIN_PAGE = r"""<!doctype html>
     const [data, setData] = ReactW.useState(null);
     const [view, setView] = ReactW.useState('connections');
     const [loading, setLoading] = ReactW.useState(false);
+    // Follow the system setting until the administrator picks a mode; the choice is kept in this browser.
+    const prefersDark = useMediaQuery('(prefers-color-scheme: dark)', { noSsr: true });
+    const [savedMode, setSavedMode] = ReactW.useState(() => localStorage.getItem(THEME_KEY));
+    const mode = savedMode === 'light' || savedMode === 'dark' ? savedMode : (prefersDark ? 'dark' : 'light');
+    const theme = ReactW.useMemo(() => makeTheme(mode), [mode]);
+    const toggleMode = () => {
+      const next = mode === 'dark' ? 'light' : 'dark';
+      localStorage.setItem(THEME_KEY, next); setSavedMode(next);
+    };
 
     const notify = ReactW.useCallback((message, severity) => { setUi((u) => ({ ...u, snackbar: { open: true, message, severity: severity || 'success' } })); }, []);
     const confirm = ReactW.useCallback((message) => new Promise((resolve) => setUi((u) => ({ ...u, confirm: { message, resolve } }))), []);
@@ -529,12 +552,14 @@ ADMIN_PAGE = r"""<!doctype html>
     const signOut = () => { sessionStorage.removeItem(TOKEN_KEY); location.reload(); };
 
     return h(ThemeProvider, { theme: theme },
-      h(CssBaseline, null),
+      h(CssBaseline, { enableColorScheme: true }),
       h(Box, { component: 'main', sx: { maxWidth: 1160, mx: 'auto', py: 4, px: { xs: 2, md: 3 } } },
-        !data ? h(Login, { onEnter: enter, loading: loading, error: ui.loginError })
+        !data ? h(ReactW.Fragment, null,
+            h(Box, { sx: { display: 'flex', justifyContent: 'flex-end' } }, h(ThemeToggle, { mode, onToggle: toggleMode, color: 'primary' })),
+            h(Login, { onEnter: enter, loading: loading, error: ui.loginError }))
           : h(UIContext.Provider, { value: uiCtx },
               h(DataContext.Provider, { value: data },
-                h(Main, { data: data, view: view, setView: setView, signOut: signOut })))),
+                h(Main, { data: data, view: view, setView: setView, signOut: signOut, themeToggle: h(ThemeToggle, { mode, onToggle: toggleMode }) })))),
       h(Snackbar, { open: ui.snackbar.open, autoHideDuration: ui.snackbar.severity === 'error' ? null : 6000, onClose: () => setUi((u) => ({ ...u, snackbar: { ...u.snackbar, open: false } })), anchorOrigin: { vertical: 'bottom', horizontal: 'left' } },
         h(Alert, { severity: ui.snackbar.severity, variant: 'filled', sx: { width: '100%' }, onClose: () => setUi((u) => ({ ...u, snackbar: { ...u.snackbar, open: false } })) }, ui.snackbar.message)),
       h(ConfirmDialog, { req: ui.confirm, onDone: (ok) => { if (ui.confirm) ui.confirm.resolve(ok); setUi((u) => ({ ...u, confirm: null })); } }));

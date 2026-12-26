@@ -182,9 +182,25 @@ Requirements: Docker Compose and an Odoo instance with an enabled external API.
    docker compose up -d --build
    ```
 
-The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. Setting `MCP_BIND=0.0.0.0` publishes `/mcp` to the local network over plain HTTP, so bearer tokens are not encrypted; do this only on a trusted network that is not reachable from the internet. The configured `owner` token is used to sign in. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo connections** tab; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
+The MCP endpoint is `http://127.0.0.1:8000/mcp`; the local admin page is `http://127.0.0.1:8001/admin`. The admin page has its own port (`MCP_ADMIN_PORT`), which Compose always publishes on `127.0.0.1` only. The service speaks plain HTTP, so it refuses to start when `/mcp` would be published beyond loopback (`MCP_BIND` other than `127.0.0.1`, or `MCP_HOST` outside Docker) unless `MCP_ALLOW_PLAINTEXT_HTTP=1` is set; with that opt-in it logs a warning, because bearer tokens then travel unencrypted. Use it only on a trusted network that is not reachable from the internet; for anything else, see [Remote access with TLS](#remote-access-with-tls). The admin page never starts beyond loopback, with or without the opt-in. The configured `owner` token is used to sign in. User tokens are shown once when created or rotated. Add later Odoo targets from the **Odoo connections** tab; a successful authenticated read is required before creating or editing a connection, and the server repeats the check so a direct API request cannot bypass it. Removing a key is allowed only after deactivating that instance; an instance without a key cannot be reactivated. Local config, instance credentials, SQLite state, and `.env` files are outside Git and the Docker build context.
 
 Choose **JSON-2** for Odoo 19+ or **XML-RPC** for Odoo 15/18 connections in the admin page. XML-RPC needs the database name, Odoo username/login, and an API key (used as the API password); JSON-2 uses an API key and an optional database name. External API availability can depend on the Odoo hosting plan. Odoo 19 introduced JSON-2; Odoo 15 and 18 use the XML-RPC integration path here.
+
+### Remote access with TLS
+
+To reach `/mcp` from other machines, keep `MCP_BIND=127.0.0.1` and put a TLS reverse proxy on the same host in front of it. Clients then send their bearer tokens over HTTPS only, and the plain-HTTP port never leaves the host. A minimal [Caddy](https://caddyserver.com/) configuration, with `mcp.example.com` as an invented name that must resolve to this host:
+
+```caddyfile
+mcp.example.com {
+	# Only the MCP endpoint; the admin page is not served on this port and stays local.
+	handle /mcp* {
+		reverse_proxy 127.0.0.1:8000
+	}
+	respond 404
+}
+```
+
+Caddy obtains and renews the certificate itself when the name is public; for a name used only inside a private network, use `tls internal` and install Caddy's local CA on the clients, or use certificates from your own CA. Any other proxy (nginx, Traefik) works the same way: terminate TLS, forward only `/mcp`, and pass request bodies and responses through unbuffered. Clients use `https://mcp.example.com/mcp`. If the proxy runs as another container, attach it to the Compose network and forward to `odoo-mcp:8000` instead of publishing the port at all.
 
 When upgrading an existing SQLite user database, the schema adds the instance allowlist while preserving existing access as `*`. After starting the upgraded service, use the admin page to replace `*` with explicit instance names for each account before configuring additional Odoo targets.
 

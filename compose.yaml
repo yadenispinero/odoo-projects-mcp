@@ -14,6 +14,11 @@ services:
       MCP_PORT: 8000
       MCP_PATH: /mcp
       MCP_ADMIN_PORT: 8001
+      # Where the ports above are published on the host; the server refuses plain HTTP beyond
+      # loopback unless MCP_ALLOW_PLAINTEXT_HTTP=1 is set in the project-root .env.
+      MCP_PUBLISHED_BIND: ${MCP_BIND:-127.0.0.1}
+      MCP_PUBLISHED_ADMIN_BIND: 127.0.0.1
+      MCP_ALLOW_PLAINTEXT_HTTP: ${MCP_ALLOW_PLAINTEXT_HTTP:-}
       ODOO_INSTANCES_FILE: /run/secrets/odoo_instances
       ODOO_INSTANCES_STORE: /data/odoo-instances.json
       MCP_USERS_FILE: /run/secrets/mcp_users
